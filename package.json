@@ -1,0 +1,23 @@
+{
+  "name": "platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "One database and one API behind the tracker, the access audit and the agent ledger.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 \"test/*.test.ts\"",
+    "migrate": "node src/migrate.ts",
+    "import:tracker": "node src/import-tracker.ts",
+    "start": "node src/server.ts"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.11.10",
+    "esbuild": "^0.25.12"
+  }
+}

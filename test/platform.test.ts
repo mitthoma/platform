@@ -1,0 +1,185 @@
+// Every test here runs against a real Postgres. Each test gets its own
+// schema, so they do not see each other's rows.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import pg from 'pg';
+import { connect, migrate } from '../src/db.ts';
+import http from 'node:http';
+import { createApi } from '../src/api.ts';
+import { listener } from '../src/http.ts';
+import { changes, history, hostHistory, latestScan, saveDisputes, saveScan, validateScan } from '../src/tracker.ts';
+
+const URL_ = process.env.DATABASE_URL;
+if (!URL_) throw new Error('Set DATABASE_URL to a Postgres database the tests may create schemas in.');
+
+let counter = 0;
+async function fresh(t: { after: (fn: () => Promise<void>) => void }): Promise<pg.Pool> {
+  const schema = `t_${process.pid}_${Date.now()}_${counter++}`;
+  const admin = connect(URL_);
+  await admin.query(`create schema ${schema}`);
+  const pool = connect(URL_, { options: `-c search_path=${schema}` });
+  await migrate(pool);
+  t.after(async () => { await pool.end(); await admin.query(`drop schema ${schema} cascade`); await admin.end(); });
+  return pool;
+}
+
+const row = (host: string, status: string, extra: Record<string, unknown> = {}) => ({ sector: 'banks', name: host.split('.')[0], host, status, groups: status === 'pq' ? ['X25519MLKEM768'] : [], protocol: status === 'unreachable' ? null : 'TLSv1.3', refusal: status === 'classical' ? 'ERR_SSL_ALERT' : null, error: status === 'unreachable' ? 'ETIMEDOUT' : null, ...extra });
+const scan = (at: string, rows: unknown[]) => ({ scannedAt: at, scanner: { node: 'v24' }, results: rows });
+const opts = { vantage: 'github-actions', source: 'scan' as const, sectors: [{ id: 'banks', name: 'Banks' }] };
+
+test('migrations apply once and are recorded', async (t) => {
+  const pool = await fresh(t);
+  assert.deepEqual(await migrate(pool), [], 'a second run applies nothing');
+  const names = (await pool.query('select name from schema_migrations')).rows.map((r) => r.name);
+  assert.deepEqual(names, fs.readdirSync(new URL('../db/migrations/', import.meta.url)).filter((f) => f.endsWith('.sql')).sort());
+});
+
+test('a migration that fails leaves nothing behind', async (t) => {
+  const pool = await fresh(t);
+  const dir = new URL(`file://${fs.mkdtempSync('/tmp/mig-')}/`);
+  fs.writeFileSync(new URL('900_bad.sql', dir), 'create table half_done (id int); select nope from nowhere;');
+  await assert.rejects(migrate(pool, dir), /900_bad\.sql failed and was rolled back/);
+  assert.equal((await pool.query(`select to_regclass('half_done') as t`)).rows[0].t, null);
+});
+
+test('the database itself refuses an answer the check does not define', async (t) => {
+  const pool = await fresh(t);
+  await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'pq')]), opts);
+  const run = (await pool.query('select id from runs')).rows[0].id;
+  const asset = (await pool.query('select id from assets')).rows[0].id;
+  await assert.rejects(pool.query(`update results set outcome = 'maybe' where run_id = $1`, [run]), /foreign key/);
+  await pool.query('delete from results');
+  await assert.rejects(pool.query(`insert into results (run_id, check_id, asset_id, outcome) values ($1, 'agent-access', $2, 'clean')`, [run, asset]), /foreign key/, 'a result cannot claim a different check than its run');
+});
+
+test('saving a scan stores one run and one result per host, and saving it again changes nothing', async (t) => {
+  const pool = await fresh(t);
+  const s = scan('2026-12-01T00:00:00Z', [row('a.example', 'pq'), row('b.example', 'classical'), row('c.example', 'unreachable', { lastKnown: 'pq' })]);
+  assert.deepEqual(await saveScan(pool, s, opts), { runId: 1, saved: true, results: 3 });
+  assert.deepEqual(await saveScan(pool, s, opts), { runId: 1, saved: false, results: 0 });
+  const latest = await latestScan(pool);
+  assert.equal(latest?.scannedAt, '2026-12-01T00:00:00.000Z');
+  assert.deepEqual(latest?.results.map((r) => [r.host, r.status, r.groups.length, r.lastKnown]), [['a.example', 'pq', 1, undefined], ['b.example', 'classical', 0, undefined], ['c.example', 'unreachable', 0, 'pq']]);
+});
+
+test('a scan that fails part way saves nothing', async (t) => {
+  const pool = await fresh(t);
+  await pool.query(`create function boom() returns trigger language plpgsql as $$ begin if new.outcome = 'classical' then raise exception 'boom'; end if; return new; end $$`);
+  await pool.query('create trigger boom before insert on results for each row execute function boom()');
+  await assert.rejects(saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'pq'), row('b.example', 'classical')]), opts), /boom/);
+  for (const table of ['runs', 'results', 'assets', 'organizations']) assert.equal((await pool.query(`select count(*)::int as n from ${table}`)).rows[0].n, 0, table);
+});
+
+test('a bad file is refused before anything is written', async () => {
+  const good = row('a.example', 'pq');
+  const cases: Array<[unknown, RegExp]> = [
+    [null, /is an object/], [scan('yesterday', [good]), /not a date/], [scan('2999-01-01T00:00:00Z', [good]), /in the future/], [scan('2026-12-01T00:00:00Z', []), /at least one/],
+    [scan('2026-12-01T00:00:00Z', [row("a.example'; drop table runs;--", 'pq')]), /not a host name/], [scan('2026-12-01T00:00:00Z', [row('a.example', 'yes')]), /not a status/],
+    [scan('2026-12-01T00:00:00Z', [good, row('A.Example', 'classical')]), /appears twice/], [scan('2026-12-01T00:00:00Z', [{ ...good, sector: 'Banks & more' }]), /not a sector id/],
+    [scan('2026-12-01T00:00:00Z', [{ ...good, name: 'x'.repeat(201) }]), /name is missing or too long/],
+  ];
+  for (const [input, message] of cases) assert.throws(() => validateScan(input), message);
+  assert.equal(validateScan(scan('2026-12-01T00:00:00Z', [row('A.Example', 'pq')])).results[0].host, 'a.example');
+});
+
+test('a change is a settled answer that differs from the last settled answer', async (t) => {
+  const pool = await fresh(t);
+  const days: Array<[string, string, string]> = [
+    ['2026-12-01', 'classical', 'pq'], ['2026-12-02', 'unreachable', 'pq'], ['2026-12-03', 'classical', 'unreachable'],
+    ['2026-12-04', 'pq', 'pq'], ['2026-12-05', 'unreachable', 'pq'], ['2026-12-06', 'classical', 'pq'],
+  ];
+  for (const [day, a, b] of days) await saveScan(pool, scan(`${day}T00:00:00Z`, [row('a.example', a), row('b.example', b)]), opts);
+  assert.deepEqual((await changes(pool)).map((c) => `${c.date.slice(0, 10)} ${c.host} ${c.from}>${c.to}`), ['2026-12-04 a.example classical>pq', '2026-12-06 a.example pq>classical']);
+  const h = await history(pool);
+  assert.deepEqual(h.map((d) => [d.total, d.pq, d.classical, d.unreachable]), [[2, 1, 1, 0], [2, 1, 0, 1], [2, 0, 1, 1], [2, 2, 0, 0], [2, 1, 0, 1], [2, 1, 1, 0]]);
+  assert.deepEqual(h[3].sectors, { banks: { total: 2, pq: 2 } });
+});
+
+test('a host keeps its history when its organization is renamed, and the old name is removed', async (t) => {
+  const pool = await fresh(t);
+  await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical', { name: 'Old Name' })]), opts);
+  await saveScan(pool, scan('2026-12-02T00:00:00Z', [row('a.example', 'pq', { name: 'New Name' })]), opts);
+  const out = await hostHistory(pool, 'A.EXAMPLE');
+  assert.equal(out?.name, 'New Name');
+  assert.deepEqual(out?.answers.map((a) => a.status), ['classical', 'pq']);
+  assert.deepEqual((await pool.query('select name from organizations')).rows, [{ name: 'New Name' }]);
+  assert.equal(await hostHistory(pool, 'nobody.example'), null);
+});
+
+test('a dispute flags a result the second network contradicts and leaves the result alone', async (t) => {
+  const pool = await fresh(t);
+  await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical'), row('b.example', 'pq'), row('c.example', 'pq')]), opts);
+  const d = (host: string, seen: string) => ({ host, seen, from: 'a second network', date: '2026-12-01', note: `second network saw ${seen}` });
+  assert.deepEqual(await saveDisputes(pool, [d('a.example', 'pq'), d('b.example', 'classical'), d('c.example', 'pq'), d('gone.example', 'pq')]), { saved: 3, unknownHosts: ['gone.example'] });
+  const rows = (await latestScan(pool))!.results;
+  assert.deepEqual(rows.map((r) => [r.host, r.status, r.disputed]), [['a.example', 'classical', 'second network saw pq'], ['b.example', 'pq', 'second network saw classical'], ['c.example', 'pq', undefined]]);
+  await assert.rejects(saveDisputes(pool, [d('a.example', 'perhaps')]), /foreign key/);
+});
+
+test('the API serves what was saved, and only saves with the right token', async (t) => {
+  const pool = await fresh(t);
+  const api = createApi({ pool, ingestToken: 'correct-horse' });
+  const get = async (path: string) => { const r = await api({ method: 'GET', path, headers: {} }); return { status: r.status, body: JSON.parse(r.body), headers: r.headers }; };
+  const post = (body: string, token?: string) => api({ method: 'POST', path: '/v1/checks/pq-key-exchange/runs', headers: token ? { authorization: `Bearer ${token}` } : {}, body });
+
+  assert.equal((await get('/health')).status, 200);
+  assert.equal((await get('/v1/checks/pq-key-exchange/latest')).status, 404);
+
+  const body = JSON.stringify(scan('2026-12-01T00:00:00Z', [row('a.example', 'pq'), row('b.example', 'classical')]));
+  assert.equal((await post(body)).status, 401);
+  assert.equal((await post(body, 'wrong-horse!!')).status, 401);
+  assert.equal((await post('{not json', 'correct-horse')).status, 400);
+  const bad = await post(JSON.stringify(scan('2026-12-01T00:00:00Z', [row('a.example', 'sure')])), 'correct-horse');
+  assert.equal(bad.status, 422);
+  assert.match(JSON.parse(bad.body).error, /not a status/);
+  assert.equal((await post('x'.repeat(2 * 1024 * 1024 + 1), 'correct-horse')).status, 413);
+  assert.equal((await post(body, 'correct-horse')).status, 201);
+  assert.equal((await post(body, 'correct-horse')).status, 200, 'the same scan again is accepted and changes nothing');
+
+  const latest = await get('/v1/checks/pq-key-exchange/latest');
+  assert.equal(latest.body.results.length, 2);
+  assert.equal(latest.headers['access-control-allow-origin'], '*');
+  assert.equal((await get('/v1/checks/pq-key-exchange/history')).body[0].pq, 1);
+  assert.deepEqual((await get('/v1/checks/pq-key-exchange/changes')).body, []);
+  assert.equal((await get('/v1/hosts/a.example')).body.answers.length, 1);
+  assert.equal((await get('/v1/hosts/nobody.example')).status, 404);
+  assert.equal((await get("/v1/hosts/a.example';select")).status, 404);
+  const checks = (await get('/v1/checks')).body;
+  assert.deepEqual(checks.map((c: any) => [c.id, c.runs]), [['agent-access', 0], ['pq-key-exchange', 1]]);
+  assert.equal((await api({ method: 'DELETE', path: '/v1/checks', headers: {} })).status, 405);
+});
+
+test('with no token configured, saving is switched off', async (t) => {
+  const pool = await fresh(t);
+  const out = await createApi({ pool })({ method: 'POST', path: '/v1/checks/pq-key-exchange/runs', headers: { authorization: 'Bearer anything' }, body: '{}' });
+  assert.equal(out.status, 503);
+});
+
+test('a database error is not shown to the caller', async (t) => {
+  const pool = await fresh(t);
+  await pool.query('drop view run_counts; drop view outcome_changes; drop table results cascade');
+  const out = await createApi({ pool })({ method: 'GET', path: '/v1/checks/pq-key-exchange/history', headers: {} });
+  assert.equal(out.status, 500);
+  assert.doesNotMatch(out.body, /results|relation|select/i);
+});
+
+test('over HTTP: routes answer, HEAD has no body, and an oversized upload gets 413', async (t) => {
+  const pool = await fresh(t);
+  const server = http.createServer(listener(createApi({ pool, ingestToken: 'tok' }))).listen(0);
+  t.after(() => new Promise<void>((done) => server.close(() => done())));
+  const base = `http://localhost:${(server.address() as { port: number }).port}`;
+  const runs = `${base}/v1/checks/pq-key-exchange/runs`;
+  const auth = { authorization: 'Bearer tok' };
+
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+  const saved = await fetch(runs, { method: 'POST', headers: auth, body: JSON.stringify(scan('2026-12-01T00:00:00Z', [row('a.example', 'pq')])) });
+  assert.equal(saved.status, 201);
+  const big = await fetch(runs, { method: 'POST', headers: auth, body: 'x'.repeat(2 * 1024 * 1024 + 10) });
+  assert.equal(big.status, 413);
+  const head = await fetch(`${base}/v1/checks`, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), '');
+  assert.equal((await (await fetch(`${base}/v1/hosts/a.example?x=1`)).json()).answers.length, 1, 'a query string does not change the address');
+});
