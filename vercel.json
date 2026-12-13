@@ -1,0 +1,5 @@
+{
+  "framework": null,
+  "installCommand": "npm ci --no-audit --no-fund",
+  "buildCommand": "node scripts/build-vercel.mjs"
+}

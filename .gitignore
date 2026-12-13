@@ -1,3 +1,5 @@
 node_modules
 cdk.out
 .env
+.vercel
+.vercel-migrate-*

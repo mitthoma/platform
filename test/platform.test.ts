@@ -6,7 +6,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import pg from 'pg';
 import { connect, migrate } from '../src/db.ts';
+import http from 'node:http';
 import { createApi } from '../src/api.ts';
+import { listener } from '../src/http.ts';
 import { changes, history, hostHistory, latestScan, saveDisputes, saveScan, validateScan } from '../src/tracker.ts';
 
 const URL_ = process.env.DATABASE_URL;
@@ -161,4 +163,23 @@ test('a database error is not shown to the caller', async (t) => {
   const out = await createApi({ pool })({ method: 'GET', path: '/v1/checks/pq-key-exchange/history', headers: {} });
   assert.equal(out.status, 500);
   assert.doesNotMatch(out.body, /results|relation|select/i);
+});
+
+test('over HTTP: routes answer, HEAD has no body, and an oversized upload gets 413', async (t) => {
+  const pool = await fresh(t);
+  const server = http.createServer(listener(createApi({ pool, ingestToken: 'tok' }))).listen(0);
+  t.after(() => new Promise<void>((done) => server.close(() => done())));
+  const base = `http://localhost:${(server.address() as { port: number }).port}`;
+  const runs = `${base}/v1/checks/pq-key-exchange/runs`;
+  const auth = { authorization: 'Bearer tok' };
+
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+  const saved = await fetch(runs, { method: 'POST', headers: auth, body: JSON.stringify(scan('2026-12-01T00:00:00Z', [row('a.example', 'pq')])) });
+  assert.equal(saved.status, 201);
+  const big = await fetch(runs, { method: 'POST', headers: auth, body: 'x'.repeat(2 * 1024 * 1024 + 10) });
+  assert.equal(big.status, 413);
+  const head = await fetch(`${base}/v1/checks`, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), '');
+  assert.equal((await (await fetch(`${base}/v1/hosts/a.example?x=1`)).json()).answers.length, 1, 'a query string does not change the address');
 });
