@@ -9,6 +9,7 @@ import { connect, migrate } from '../src/db.ts';
 import http from 'node:http';
 import { createApi } from '../src/api.ts';
 import { listener } from '../src/http.ts';
+import { vercelHandler } from '../src/vercel.ts';
 import { changes, history, hostHistory, latestScan, saveDisputes, saveScan, validateScan } from '../src/tracker.ts';
 
 const URL_ = process.env.DATABASE_URL;
@@ -182,4 +183,21 @@ test('over HTTP: routes answer, HEAD has no body, and an oversized upload gets 4
   assert.equal(head.status, 200);
   assert.equal(await head.text(), '');
   assert.equal((await (await fetch(`${base}/v1/hosts/a.example?x=1`)).json()).answers.length, 1, 'a query string does not change the address');
+});
+
+test('on Vercel with no database attached, every address says so with a 503, and works once it is set', async (t) => {
+  const env: Record<string, string | undefined> = {};
+  const server = http.createServer(vercelHandler(env)).listen(0);
+  t.after(() => new Promise<void>((done) => server.close(() => done())));
+  const base = `http://localhost:${(server.address() as { port: number }).port}`;
+
+  const before = await fetch(`${base}/health`);
+  assert.equal(before.status, 503);
+  assert.deepEqual(await before.json(), { error: 'No database is connected to this deployment yet.' });
+  const head = await fetch(`${base}/v1/checks`, { method: 'HEAD' });
+  assert.equal(head.status, 503);
+  assert.equal(await head.text(), '');
+
+  env.DATABASE_URL = URL_;
+  assert.equal((await fetch(`${base}/health`)).status, 200, 'the missing-database answer is not remembered');
 });
