@@ -62,7 +62,7 @@ The cheap way to run this. The API runs as one Vercel function and the database 
 1. **Import this repo into Vercel** as a new project. Leave every build setting alone.
 2. **Add the database.** In the project's Storage tab, add Neon and pick the free plan. It sets `DATABASE_URL` and `DATABASE_URL_UNPOOLED` on the project by itself.
 3. **Add the token for saving scans.** Run `openssl rand -hex 24` in a terminal, and put the result in the project's environment variables as `INGEST_TOKEN`. Keep a copy for step 6.
-4. **Redeploy.** The build applies the migrations before it publishes anything. If a migration fails, the build fails and the old version stays up.
+4. **Redeploy.** The build applies the migrations before it publishes anything. If a migration fails, the build fails and the old version stays up. Only the production build does this. Preview builds, which Vercel runs for every branch and pull request, are given the same database address, so they skip migrations: otherwise a pull request could change the production database before it was merged.
 5. **Check it.** Open `https://<your project>.vercel.app/health`. It should say `{"ok":true}`. If it says no database is connected, step 2 has not reached this deployment: check the project's environment variables for `DATABASE_URL`, then redeploy.
 6. **Load the history**, from this repo on your own machine:
    `PLATFORM_URL=https://<your project>.vercel.app INGEST_TOKEN=<the token> node src/send-history.ts ../pq-tracker`
