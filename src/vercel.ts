@@ -9,9 +9,25 @@ import { createApi } from './api.ts';
 import { connect } from './db.ts';
 import { listener } from './http.ts';
 
-let handler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined;
+type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 
-export default function vercel(req: IncomingMessage, res: ServerResponse) {
-  handler ??= listener(createApi({ pool: connect(process.env.DATABASE_URL, { max: 2 }), ingestToken: process.env.INGEST_TOKEN }));
-  return handler(req, res);
+// Deployed before the database is attached, every request used to crash with a
+// bare 500. Now it says what is missing. Nothing is cached in that case, so the
+// first request after the address is set works without a redeploy of this code.
+export function vercelHandler(env: Record<string, string | undefined> = process.env): Handler {
+  let handler: Handler | undefined;
+  return async (req, res) => {
+    if (!handler) {
+      if (!env.DATABASE_URL) {
+        res
+          .writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          .end(req.method === 'HEAD' ? undefined : JSON.stringify({ error: 'No database is connected to this deployment yet.' }));
+        return;
+      }
+      handler = listener(createApi({ pool: connect(env.DATABASE_URL, { max: 2 }), ingestToken: env.INGEST_TOKEN }));
+    }
+    return handler(req, res);
+  };
 }
+
+export default vercelHandler();

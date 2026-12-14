@@ -63,13 +63,13 @@ The cheap way to run this. The API runs as one Vercel function and the database 
 2. **Add the database.** In the project's Storage tab, add Neon and pick the free plan. It sets `DATABASE_URL` and `DATABASE_URL_UNPOOLED` on the project by itself.
 3. **Add the token for saving scans.** Run `openssl rand -hex 24` in a terminal, and put the result in the project's environment variables as `INGEST_TOKEN`. Keep a copy for step 6.
 4. **Redeploy.** The build applies the migrations before it publishes anything. If a migration fails, the build fails and the old version stays up.
-5. **Check it.** Open `https://<your project>.vercel.app/health`. It should say `{"ok":true}`.
+5. **Check it.** Open `https://<your project>.vercel.app/health`. It should say `{"ok":true}`. If it says no database is connected, step 2 has not reached this deployment: check the project's environment variables for `DATABASE_URL`, then redeploy.
 6. **Load the history**, from this repo on your own machine:
    `PLATFORM_URL=https://<your project>.vercel.app INGEST_TOKEN=<the token> node src/send-history.ts ../pq-tracker`
 
 What this gives up compared with the AWS setup below: the database has a public address, protected by a password and TLS, where the AWS one sits in a network with no route in. And it sleeps after five idle minutes, so the first request after a quiet spell is slow.
 
-Not verified: this has not been deployed to Vercel. The build was run locally and the function it produces was served and tested against a local Postgres.
+Deployed to Vercel on December 13, 2026. Not verified yet: the Neon database behind it. The build was also run locally and the function it produces was served and tested against a local Postgres.
 
 ## On AWS
 
