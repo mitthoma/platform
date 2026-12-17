@@ -1,6 +1,7 @@
 // What Vercel runs to build this project (see vercel.json).
 //
-//   1. Applies any new database migrations, if a database address is set.
+//   1. Applies any new database migrations, if a database address is set and
+//      this is the production build (see may-migrate.mjs for why).
 //   2. Bundles the API into one function and writes it where Vercel looks:
 //      .vercel/output, in Vercel's Build Output format.
 //
@@ -11,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { build } from 'esbuild';
+import { mayMigrate } from './may-migrate.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
 const out = path.join(root, '.vercel/output');
@@ -20,7 +22,10 @@ const bundle = { bundle: true, platform: 'node', target: 'node22', format: 'cjs'
 
 // Migrations take a lock that only works on a direct connection, so the unpooled address is used when there is one.
 const direct = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL;
-if (direct) {
+const migrate = mayMigrate(process.env);
+if (direct && !migrate.run) {
+  console.log(`Skipping migrations: this is ${migrate.why}. Migrations are applied by the production build only.`);
+} else if (direct) {
   const tmp = fs.mkdtempSync(path.join(root, '.vercel-migrate-'));
   try {
     await build({ ...bundle, entryPoints: [path.join(root, 'src/migrate.ts')], outfile: path.join(tmp, 'migrate.cjs') });
