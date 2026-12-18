@@ -6,7 +6,7 @@ Each of those started as files in git and a scheduled job. That works until you 
 
 ## Status
 
-First version. The tracker's layer is complete: every scan it has ever committed loads into Postgres, and the API serves it. The other layers have tables and nothing writing to them yet. **Nothing is deployed.** The tracker site still reads its own files. There are two ways to deploy: free on Vercel and Neon, or sealed off on AWS for about $20 to $25 a month.
+The tracker's layer is complete: every scan it has ever committed is in Postgres, and the API serves it. Every product can also send a report after each scheduled job, and the API says when each last ran and how it went. The audit's layer has tables and nothing writing to them yet. It runs on Vercel and Neon. The tracker site still reads its own files. There are two ways to deploy: free on Vercel and Neon, or sealed off on AWS for about $20 to $25 a month.
 
 ## The shape
 
@@ -39,9 +39,31 @@ Public, read-only, JSON.
 | `GET /v1/checks/pq-key-exchange/history` | One line of totals per scan |
 | `GET /v1/checks/pq-key-exchange/changes` | Every host whose answer changed |
 | `GET /v1/hosts/<host>` | Everything on record for one host |
+| `GET /v1/products` | Every product, with its newest report of each kind |
+| `GET /v1/products/<product>/reports` | That product's last 100 reports, newest first |
+| `GET /v1/products/<product>/reports/<kind>` | The same, for one kind of job |
 | `GET /health` | Whether the database answers |
 
-One address writes: `POST /v1/checks/pq-key-exchange/runs` saves a scan. It needs a token, checks every field before touching the database, and saving the same scan twice changes nothing.
+Two addresses write. Each needs a token, checks every field before touching the database, and saving the same thing twice changes nothing.
+
+- `POST /v1/checks/pq-key-exchange/runs` saves a scan.
+- `POST /v1/products/<product>/reports` saves a report.
+
+### Reports
+
+Each product has jobs on a schedule: a scan, a scoring run, a data refresh, an agent run. The only record of whether last night's ran was that repo's own CI log. A report is one job's own account of one run, sent when it finishes:
+
+```bash
+curl -X POST "$PLATFORM_URL/v1/products/grounded/reports" \
+  -H "authorization: Bearer $REPORT_TOKEN" -H 'content-type: application/json' \
+  -d '{"kind":"eval","ranAt":"2026-12-18T08:17:00Z","ok":true,"commit":"af3b1e0",
+       "url":"https://github.com/mitthoma/grounded/actions/runs/1",
+       "figures":{"recallAt1":0.973,"declined":1}}'
+```
+
+`figures` is up to 40 named numbers. The platform does not interpret them. It keeps them in order, so a score that slides over a month can be seen.
+
+Each product has its own token, and a token writes for that product only. They are one setting on the server, `REPORT_TOKENS`, written `grounded=<token>,nightshift=<token>`. A product with no token there cannot be written to. A token under 24 characters switches report writes off and says so in the log. Products themselves are added by a migration, not by a sender.
 
 ### How long an answer is kept
 
@@ -136,7 +158,10 @@ To take it down: turn off deletion protection on the database in the console, th
 
 ## Not built yet
 
-- Nothing writes findings. The table is there for the access audit's reports.
+- Nothing writes findings. The table is there for the access audit's results.
+- No product sends a report yet. The address is here; each repo's job has to call it.
+- A page that shows the reports. Today they are JSON.
+- Reports on the AWS setup. The Lambda reads them and has no token setting, so it refuses every write.
 - The tracker site still reads files from git. Switching it to this API is its own change.
 - The history's breakdown of why sites said no is not reproduced. The raw refusal for every result is stored.
 
