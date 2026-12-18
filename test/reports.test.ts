@@ -82,10 +82,10 @@ test('the token setting is read strictly', () => {
   try { parseTokens('grounded=tooshorttoken'); } catch (err) { assert.ok(!(err as Error).message.includes('tooshorttoken')); }
 });
 
-test('the five products are there from the migration, with no reports', async (t) => {
+test('the products are there from the migrations, with no reports', async (t) => {
   const pool = await fresh(t);
   const list = await products(pool);
-  assert.deepEqual(list.map((p) => p.id), ['datacentersnearme', 'grounded', 'nightshift', 'platform', 'pq-tracker']);
+  assert.deepEqual(list.map((p) => p.id), ['agent-access-audit', 'datacentersnearme', 'grounded', 'nightshift', 'platform', 'pq-tracker']);
   assert.ok(list.every((p) => p.latest.length === 0 && p.repo.startsWith('https://github.com/mitthoma/')));
 });
 
