@@ -41,6 +41,16 @@ Public, read-only, JSON.
 
 One address writes: `POST /v1/checks/pq-key-exchange/runs` saves a scan. It needs a token, checks every field before touching the database, and saving the same scan twice changes nothing.
 
+### How long an answer is kept
+
+The data changes when a scan is saved, about once a day, so the five read addresses may be remembered. A browser keeps an answer for one minute. The CDN in front of the function keeps it for five, and for five more may hand out the old one while it fetches a new one. Worst case, a newly saved scan goes unseen for about ten minutes. In return, a read the CDN can answer runs no function and no query.
+
+Every read answer carries an `ETag`. Send it back as `If-None-Match` and an unchanged answer comes back as an empty `304`.
+
+Errors, `/health` and the write address are never kept by anyone.
+
+This is the Vercel setup. The AWS setup below has no CDN in front of the function, so there the five-minute line does nothing until one is added.
+
 ## Run it
 
 Needs Node 22.18 or newer and a Postgres.

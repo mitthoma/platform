@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import pg from 'pg';
 import { connect, migrate } from '../src/db.ts';
 import http from 'node:http';
-import { createApi } from '../src/api.ts';
+import { createApi, sameTag } from '../src/api.ts';
 import { listener } from '../src/http.ts';
 import { vercelHandler } from '../src/vercel.ts';
 import { changes, history, hostHistory, latestScan, saveDisputes, saveScan, validateScan } from '../src/tracker.ts';
@@ -152,6 +152,69 @@ test('the API serves what was saved, and only saves with the right token', async
   assert.equal((await api({ method: 'DELETE', path: '/v1/checks', headers: {} })).status, 405);
 });
 
+test('reads may be kept by a browser and a CDN, and everything else is kept by no one', async (t) => {
+  const pool = await fresh(t);
+  const api = createApi({ pool, ingestToken: 'tok' });
+  await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'pq')]), opts);
+  const get = (path: string, headers: Record<string, string> = {}) => api({ method: 'GET', path, headers });
+  const latest = '/v1/checks/pq-key-exchange/latest';
+
+  for (const path of ['/v1/checks', latest, '/v1/checks/pq-key-exchange/history', '/v1/checks/pq-key-exchange/changes', '/v1/hosts/a.example']) {
+    const out = await get(path);
+    assert.equal(out.status, 200, path);
+    assert.equal(out.headers['cache-control'], 'public, max-age=60', path);
+    assert.equal(out.headers['cdn-cache-control'], 'public, max-age=300, stale-while-revalidate=300', path);
+    assert.match(out.headers.etag, /^"[A-Za-z0-9_-]{27}"$/, path);
+  }
+
+  const upload = { method: 'POST', path: '/v1/checks/pq-key-exchange/runs', body: JSON.stringify(scan('2026-12-02T00:00:00Z', [row('a.example', 'classical')])) };
+  const notKept = [
+    await get('/health'),
+    await get('/v1/hosts/nope.example'),
+    await get('/nowhere'),
+    await api({ ...upload, headers: {} }),
+    await api({ method: 'DELETE', path: latest, headers: {} }),
+    await api({ ...upload, headers: { authorization: 'Bearer tok' } }),
+  ];
+  assert.deepEqual(notKept.map((o) => o.status), [200, 404, 404, 401, 405, 201]);
+  for (const out of notKept) {
+    assert.equal(out.headers['cache-control'], 'no-store', `status ${out.status}`);
+    assert.equal(out.headers['cdn-cache-control'], undefined, `status ${out.status}`);
+    assert.equal(out.headers.etag, undefined, `status ${out.status}`);
+  }
+});
+
+test('a caller who already holds the answer is told so, until the answer changes', async (t) => {
+  const pool = await fresh(t);
+  const api = createApi({ pool });
+  await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'pq')]), opts);
+  const latest = (tag?: string) => api({ method: 'GET', path: '/v1/checks/pq-key-exchange/latest', headers: tag ? { 'if-none-match': tag } : {} });
+
+  const first = await latest();
+  const tag = first.headers.etag;
+  assert.equal((await latest()).headers.etag, tag, 'the same body gets the same tag');
+
+  for (const sent of [tag, `W/${tag}`, `"something-else", W/${tag}`, '*']) {
+    const out = await latest(sent);
+    assert.equal(out.status, 304, sent);
+    assert.equal(out.body, '', sent);
+    assert.equal(out.headers.etag, tag, sent);
+    assert.equal(out.headers['cache-control'], 'public, max-age=60', sent);
+    assert.equal(out.headers['content-type'], undefined, sent);
+  }
+  assert.equal((await latest('"something-else"')).status, 200);
+  assert.equal((await api({ method: 'GET', path: '/nowhere', headers: { 'if-none-match': '*' } })).status, 404, 'an error is never swapped for a 304');
+
+  await saveScan(pool, scan('2026-12-02T00:00:00Z', [row('a.example', 'classical')]), opts);
+  const after = await latest(tag);
+  assert.equal(after.status, 200, 'a new scan is a new body');
+  assert.notEqual(after.headers.etag, tag);
+  assert.equal(JSON.parse(after.body).results[0].status, 'classical');
+
+  assert.equal(sameTag(undefined, tag), false);
+  assert.equal(sameTag('', tag), false);
+});
+
 test('with no token configured, saving is switched off', async (t) => {
   const pool = await fresh(t);
   const out = await createApi({ pool })({ method: 'POST', path: '/v1/checks/pq-key-exchange/runs', headers: { authorization: 'Bearer anything' }, body: '{}' });
@@ -183,6 +246,11 @@ test('over HTTP: routes answer, HEAD has no body, and an oversized upload gets 4
   assert.equal(head.status, 200);
   assert.equal(await head.text(), '');
   assert.equal((await (await fetch(`${base}/v1/hosts/a.example?x=1`)).json()).answers.length, 1, 'a query string does not change the address');
+  const tag = (await fetch(`${base}/v1/checks`)).headers.get('etag')!;
+  const unchanged = await fetch(`${base}/v1/checks`, { headers: { 'if-none-match': tag } });
+  assert.equal(unchanged.status, 304);
+  assert.equal(await unchanged.text(), '');
+  assert.equal(big.headers.get('cache-control'), 'no-store');
 });
 
 test('on Vercel with no database attached, every address says so with a 503, and works once it is set', async (t) => {
