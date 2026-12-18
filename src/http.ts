@@ -15,7 +15,7 @@ export function listener(handle: (request: Request) => Promise<Response>) {
       if (size <= MAX_BODY) chunks.push(chunk); // past the limit, the rest is read and thrown away
     }
     if (size > MAX_BODY) {
-      res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ error: 'The request is larger than 2 MB.' }));
+      res.writeHead(413, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }).end(JSON.stringify({ error: 'The request is larger than 2 MB.' }));
       return;
     }
     const url = new URL(req.url ?? '/', 'http://localhost');

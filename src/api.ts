@@ -2,7 +2,7 @@
 // server and the Lambda entry point both call it, so there is one set of
 // routes and one set of tests.
 
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type pg from 'pg';
 import { changes, history, hostHistory, latestScan, saveScan, CHECK } from './tracker.ts';
 
@@ -27,15 +27,48 @@ export interface Options {
 
 const MAX_BODY = 2 * 1024 * 1024;
 
+// Nothing is kept by a browser or a CDN unless a route says so. An error, a
+// health check or the answer to an upload is only true for the moment it was sent.
 const json = (status: number, data: unknown, extra: Record<string, string> = {}): Response => ({
   status,
-  headers: { 'content-type': 'application/json; charset=utf-8', 'x-content-type-options': 'nosniff', ...extra },
+  headers: { 'content-type': 'application/json; charset=utf-8', 'x-content-type-options': 'nosniff', 'cache-control': 'no-store', ...extra },
   body: JSON.stringify(data),
 });
 
-// Read routes are public data, so any site may fetch them and a short cache is safe.
-const read = (data: unknown) => json(200, data, { 'access-control-allow-origin': '*', 'cache-control': 'public, max-age=60' });
+// Read routes are public data that changes when a scan is saved, about once a
+// day. A browser may keep an answer for a minute. The CDN in front keeps it for
+// five, and for five more may hand out the old answer while it fetches a new
+// one. So the longest a saved scan goes unseen is about ten minutes, and in
+// between, a read costs neither a function run nor a database query.
+const BROWSER_SECONDS = 60;
+const CDN_SECONDS = 300;
+const READ_HEADERS = {
+  'access-control-allow-origin': '*',
+  'cache-control': `public, max-age=${BROWSER_SECONDS}`,
+  'cdn-cache-control': `public, max-age=${CDN_SECONDS}, stale-while-revalidate=${CDN_SECONDS}`,
+};
+
+/** A read answer, tagged with a fingerprint of its body so a caller who already has it can be told so. */
+function read(data: unknown): Response {
+  const out = json(200, data, READ_HEADERS);
+  out.headers.etag = `"${createHash('sha256').update(out.body).digest('base64url').slice(0, 27)}"`;
+  return out;
+}
 const fail = (status: number, error: string) => json(status, { error });
+
+/** True when the caller's If-None-Match names this tag. A CDN may have marked the tag weak (W/) on the way through. */
+export function sameTag(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const bare = (tag: string) => tag.trim().replace(/^W\//, '');
+  return ifNoneMatch.split(',').some((tag) => tag.trim() === '*' || bare(tag) === etag);
+}
+
+/** Swaps a read answer for an empty 304 when the caller already holds the same body. */
+function unlessUnchanged(request: Request, out: Response): Response {
+  if (out.status !== 200 || !out.headers.etag || !sameTag(request.headers['if-none-match'], out.headers.etag)) return out;
+  const { 'content-type': _type, ...headers } = out.headers;
+  return { status: 304, headers, body: '' };
+}
 
 function sameToken(given: string, expected: string): boolean {
   const a = Buffer.from(given);
@@ -44,37 +77,39 @@ function sameToken(given: string, expected: string): boolean {
 }
 
 export function createApi({ pool, ingestToken }: Options) {
+  async function get(path: string): Promise<Response> {
+    if (path === '/health') {
+      await pool.query('select 1');
+      return json(200, { ok: true });
+    }
+    if (path === '/v1/checks') {
+      const out = await pool.query(
+        `select c.id, c.layer, c.asset_kind as "assetKind", c.title, c.question,
+                (select max(started_at) from runs r where r.check_id = c.id) as "lastRun",
+                (select count(*)::integer from runs r where r.check_id = c.id) as runs
+         from checks c order by c.id`,
+      );
+      return read(out.rows);
+    }
+    if (path === `/v1/checks/${CHECK}/latest`) {
+      const scan = await latestScan(pool);
+      return scan ? read(scan) : fail(404, 'No scan has been saved yet.');
+    }
+    if (path === `/v1/checks/${CHECK}/history`) return read(await history(pool));
+    if (path === `/v1/checks/${CHECK}/changes`) return read(await changes(pool));
+    const host = path.match(/^\/v1\/hosts\/([A-Za-z0-9.-]{1,253})$/);
+    if (host) {
+      const out = await hostHistory(pool, host[1]);
+      return out ? read(out) : fail(404, 'That host is not tracked.');
+    }
+    return fail(404, 'No such address.');
+  }
+
   return async function handle(request: Request): Promise<Response> {
     const method = request.method.toUpperCase();
     const path = request.path.replace(/\/+$/, '') || '/';
     try {
-      if (method === 'GET' || method === 'HEAD') {
-        if (path === '/health') {
-          await pool.query('select 1');
-          return json(200, { ok: true });
-        }
-        if (path === '/v1/checks') {
-          const out = await pool.query(
-            `select c.id, c.layer, c.asset_kind as "assetKind", c.title, c.question,
-                    (select max(started_at) from runs r where r.check_id = c.id) as "lastRun",
-                    (select count(*)::integer from runs r where r.check_id = c.id) as runs
-             from checks c order by c.id`,
-          );
-          return read(out.rows);
-        }
-        if (path === `/v1/checks/${CHECK}/latest`) {
-          const scan = await latestScan(pool);
-          return scan ? read(scan) : fail(404, 'No scan has been saved yet.');
-        }
-        if (path === `/v1/checks/${CHECK}/history`) return read(await history(pool));
-        if (path === `/v1/checks/${CHECK}/changes`) return read(await changes(pool));
-        const host = path.match(/^\/v1\/hosts\/([A-Za-z0-9.-]{1,253})$/);
-        if (host) {
-          const out = await hostHistory(pool, host[1]);
-          return out ? read(out) : fail(404, 'That host is not tracked.');
-        }
-        return fail(404, 'No such address.');
-      }
+      if (method === 'GET' || method === 'HEAD') return unlessUnchanged(request, await get(path));
 
       if (method === 'POST' && path === `/v1/checks/${CHECK}/runs`) {
         if (!ingestToken) return fail(503, 'Saving scans is switched off here.');
