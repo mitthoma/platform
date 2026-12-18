@@ -5,6 +5,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type pg from 'pg';
 import { changes, history, hostHistory, latestScan, saveScan, CHECK } from './tracker.ts';
+import { isSlug, productExists, products, reports, saveReport } from './reports.ts';
 
 export interface Request {
   method: string;
@@ -23,9 +24,12 @@ export interface Options {
   pool: pg.Pool;
   /** Secret the scan job sends to save a scan. Uploads are refused when it is unset. */
   ingestToken?: string;
+  /** Which secret may send reports for which product. A product with none cannot be written to. */
+  reportTokens?: Map<string, string>;
 }
 
 const MAX_BODY = 2 * 1024 * 1024;
+const MAX_REPORT = 16 * 1024;
 
 // Nothing is kept by a browser or a CDN unless a route says so. An error, a
 // health check or the answer to an upload is only true for the moment it was sent.
@@ -76,7 +80,7 @@ function sameToken(given: string, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export function createApi({ pool, ingestToken }: Options) {
+export function createApi({ pool, ingestToken, reportTokens = new Map() }: Options) {
   async function get(path: string): Promise<Response> {
     if (path === '/health') {
       await pool.query('select 1');
@@ -102,6 +106,12 @@ export function createApi({ pool, ingestToken }: Options) {
       const out = await hostHistory(pool, host[1]);
       return out ? read(out) : fail(404, 'That host is not tracked.');
     }
+    if (path === '/v1/products') return read(await products(pool));
+    const listed = path.match(/^\/v1\/products\/([a-z0-9-]{1,40})\/reports(?:\/([a-z0-9-]{1,40}))?$/);
+    if (listed) {
+      const out = await reports(pool, listed[1], listed[2]);
+      return out ? read(out) : fail(404, 'There is no such product.');
+    }
     return fail(404, 'No such address.');
   }
 
@@ -123,6 +133,26 @@ export function createApi({ pool, ingestToken }: Options) {
           return json(out.saved ? 201 : 200, out);
         } catch (err) {
           // Validation errors say what was wrong with the file. They never include database detail.
+          if (err instanceof Error && !('code' in err)) return fail(422, err.message);
+          throw err;
+        }
+      }
+
+      const report = method === 'POST' ? path.match(/^\/v1\/products\/([^/]{1,60})\/reports$/) : null;
+      if (report) {
+        const product = report[1];
+        // The token is checked before anything is said about the product, so a caller without one learns nothing.
+        const expected = reportTokens.get(product);
+        const given = (request.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+        if (!given || !expected || !sameToken(given, expected)) return fail(401, 'Missing or wrong token for this product.');
+        if (!isSlug(product) || !(await productExists(pool, product))) return fail(404, 'There is no such product.');
+        if (!request.body || request.body.length > MAX_REPORT) return fail(413, 'The report is missing or larger than 16 KB.');
+        let body: unknown;
+        try { body = JSON.parse(request.body); } catch { return fail(400, 'The body is not JSON.'); }
+        try {
+          const out = await saveReport(pool, product, body);
+          return json(out.saved ? 201 : 200, out);
+        } catch (err) {
           if (err instanceof Error && !('code' in err)) return fail(422, err.message);
           throw err;
         }
