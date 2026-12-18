@@ -22,9 +22,11 @@ First version. The tracker's layer is complete: every scan it has ever committed
 
 Two rules are held by the database, not by the code that writes to it. A result can only carry an answer its check defines. A result can only belong to a run of the same check. Try to break either and Postgres refuses.
 
-Changes are not stored. "Did this site switch?" is a view over the results: a settled answer that differs from the last settled answer, skipping the days it could not connect. Loaded with the tracker's real history, that view gives the same five changes the tracker's own log holds, and the importer fails if it ever does not.
+"Did this site switch?" is defined by a view over the results: a settled answer that differs from the last settled answer, skipping the days it could not connect. Loaded with the tracker's real history, it gives the same five changes the tracker's own log holds, and the importer fails if it ever does not.
 
-The whole schema is one file: [`db/migrations/001_init.sql`](db/migrations/001_init.sql).
+Reading that view means walking every result ever stored, so the answer is worked out once, when a scan is saved, and kept: the changes in one table, each scan's totals in another. The view stays as the definition, and a test holds the stored copy equal to it after every save, including a scan that turns up out of order. The history and changes routes read the two small tables.
+
+The schema is two files in [`db/migrations/`](db/migrations): the tables, then the stored totals and changes.
 
 ## The API
 

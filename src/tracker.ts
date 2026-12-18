@@ -125,8 +125,53 @@ export async function saveScan(pool: pg.Pool, input: unknown, options: SaveOptio
        select $1, $2, a.id, i.outcome, i.detail from incoming i join assets a on a.kind = 'host' and a.identifier = i.host`,
       [runId, CHECK],
     );
+    await summarize(db, runId, scan.scannedAt);
     return { runId, saved: true, results: inserted.rowCount ?? 0 };
   });
+}
+
+/**
+ * Works out, once, what the history and changes routes will be asked for:
+ * this run's totals, and which hosts changed their settled answer in it.
+ *
+ * A scan almost always arrives newer than every scan before it. Then each
+ * host is compared with its own last settled answer and the differences are
+ * added. If a scan arrives out of order, a later run's "previous answer" may
+ * now be this one, so the stored changes are rebuilt from the view instead.
+ */
+async function summarize(db: Db, runId: number, startedAt: string): Promise<void> {
+  await db.query('select write_run_totals($1)', [runId]);
+  // A run saved by code from before these tables existed has results and no totals. That can only happen in the
+  // minute between the migration and the new code going live. If one is found it is filled in, and the changes rebuilt.
+  const unsummarized = await db.query(
+    `select write_run_totals(ru.id) from runs ru
+     where ru.check_id = $1 and ru.id <> $2
+       and exists (select 1 from results r where r.run_id = ru.id)
+       and not exists (select 1 from run_totals t where t.run_id = ru.id)`,
+    [CHECK, runId],
+  );
+  const later = await db.query('select 1 from runs where check_id = $1 and id <> $2 and started_at >= $3 limit 1', [CHECK, runId, startedAt]);
+  if (later.rows[0] || unsummarized.rows.length > 0) {
+    await db.query('select rebuild_changes($1)', [CHECK]);
+    return;
+  }
+  await db.query(
+    `insert into changes (check_id, asset_id, run_id, changed_at, from_outcome, to_outcome)
+     select r.check_id, r.asset_id, r.run_id, $3, last.outcome, r.outcome
+     from results r
+     join check_outcomes co on co.check_id = r.check_id and co.outcome = r.outcome and co.settled
+     join lateral (
+       select r2.outcome
+       from results r2
+       join runs ru2 on ru2.id = r2.run_id
+       join check_outcomes co2 on co2.check_id = r2.check_id and co2.outcome = r2.outcome and co2.settled
+       where r2.asset_id = r.asset_id and r2.check_id = r.check_id and ru2.started_at < $3
+       order by ru2.started_at desc
+       limit 1
+     ) last on true
+     where r.run_id = $1 and r.check_id = $2 and last.outcome <> r.outcome`,
+    [runId, CHECK, startedAt],
+  );
 }
 
 export interface DisputeInput { host: string; seen: string; from: string; date: string; note: string }
@@ -181,13 +226,16 @@ export async function latestScan(db: Db, vantage?: string) {
   return { scannedAt: run.rows[0].started_at.toISOString(), vantage: run.rows[0].vantage, scanner: run.rows[0].tool, results: rows.rows.map(toRow) };
 }
 
-/** One entry per scan, oldest first, in the shape of data/history.json (without the breakdown of reasons). */
+/**
+ * One entry per scan, oldest first, in the shape of data/history.json (without
+ * the breakdown of reasons). Read from the totals stored when each scan was
+ * saved, so the cost does not grow with the number of hosts.
+ */
 export async function history(db: Db) {
   const totals = await db.query(
-    `select ru.id, ru.started_at, r.outcome, s.id as sector, count(*)::integer as n
-     from runs ru join results r on r.run_id = ru.id
-     join assets a on a.id = r.asset_id join organizations o on o.id = a.organization_id left join sectors s on s.id = o.sector_id
-     where ru.check_id = $1 group by ru.id, ru.started_at, r.outcome, s.id order by ru.started_at`,
+    `select ru.id, ru.started_at, t.outcome, t.sector_id as sector, t.assets as n
+     from runs ru join run_totals t on t.run_id = ru.id
+     where ru.check_id = $1 order by ru.started_at, ru.id`,
     [CHECK],
   );
   const days = new Map<string, any>();
@@ -204,11 +252,15 @@ export async function history(db: Db) {
   return [...days.values()];
 }
 
-/** Every time a host's settled answer changed, oldest first, in the shape of data/changes.json. */
+/**
+ * Every time a host's settled answer changed, oldest first, in the shape of
+ * data/changes.json. Read from the changes stored when each scan was saved.
+ * Names and sectors are the host's current ones.
+ */
 export async function changes(db: Db) {
   const out = await db.query(
     `select c.changed_at, s.id as sector, o.name, a.identifier as host, c.from_outcome, c.to_outcome
-     from outcome_changes c join assets a on a.id = c.asset_id join organizations o on o.id = a.organization_id left join sectors s on s.id = o.sector_id
+     from changes c join assets a on a.id = c.asset_id join organizations o on o.id = a.organization_id left join sectors s on s.id = o.sector_id
      where c.check_id = $1 order by c.changed_at, a.identifier`,
     [CHECK],
   );

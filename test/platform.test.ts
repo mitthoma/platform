@@ -98,6 +98,117 @@ test('a change is a settled answer that differs from the last settled answer', a
   assert.deepEqual(h[3].sectors, { banks: { total: 2, pq: 2 } });
 });
 
+// What the two routes returned before the totals and changes were stored: worked out from every result, on the spot.
+async function theOldWay(pool: pg.Pool) {
+  const totals = await pool.query(
+    `select ru.started_at, o.sector_id as sector, r.outcome, count(*)::integer as n
+     from runs ru join results r on r.run_id = ru.id join assets a on a.id = r.asset_id join organizations o on o.id = a.organization_id
+     where ru.check_id = 'pq-key-exchange' group by ru.id, ru.started_at, o.sector_id, r.outcome order by ru.started_at, o.sector_id, r.outcome`,
+  );
+  const moved = await pool.query(
+    `select c.changed_at, a.identifier as host, c.from_outcome, c.to_outcome from outcome_changes c join assets a on a.id = c.asset_id
+     where c.check_id = 'pq-key-exchange' order by c.changed_at, a.identifier`,
+  );
+  return {
+    totals: totals.rows.map((r) => `${r.started_at.toISOString()} ${r.sector} ${r.outcome} ${r.n}`),
+    changes: moved.rows.map((r) => `${r.changed_at.toISOString()} ${r.host} ${r.from_outcome}>${r.to_outcome}`),
+  };
+}
+async function asStored(pool: pg.Pool) {
+  const days = await history(pool);
+  return {
+    totals: (await pool.query(`select ru.started_at, t.sector_id as sector, t.outcome, t.assets as n from run_totals t join runs ru on ru.id = t.run_id order by ru.started_at, t.sector_id, t.outcome`)).rows.map((r) => `${r.started_at.toISOString()} ${r.sector} ${r.outcome} ${r.n}`),
+    changes: (await changes(pool)).map((c) => `${c.date} ${c.host} ${c.from}>${c.to}`),
+    days,
+  };
+}
+const other = (host: string, status: string) => row(host, status, { sector: 'retail' });
+const TWO_SECTORS = { ...opts, sectors: [{ id: 'banks', name: 'Banks' }, { id: 'retail', name: 'Retail' }] };
+
+test('totals and changes stored at save are exactly what the old way works out', async (t) => {
+  const pool = await fresh(t);
+  const days: Array<[string, unknown[]]> = [
+    ['2026-12-01T00:00:00Z', [row('a.example', 'classical'), row('b.example', 'pq'), other('c.example', 'classical')]],
+    ['2026-12-02T00:00:00Z', [row('a.example', 'pq'), row('b.example', 'unreachable'), other('c.example', 'classical')]],
+    ['2026-12-03T00:00:00Z', [row('a.example', 'pq'), row('b.example', 'pq'), other('c.example', 'pq'), other('d.example', 'classical')]],
+    ['2026-12-04T00:00:00Z', [row('a.example', 'classical'), row('b.example', 'classical'), other('c.example', 'unreachable'), other('d.example', 'pq')]],
+  ];
+  for (const [at, rows] of days) {
+    await saveScan(pool, scan(at, rows), TWO_SECTORS);
+    const stored = await asStored(pool);
+    const old = await theOldWay(pool);
+    assert.deepEqual(stored.totals, old.totals, `totals after ${at}`);
+    assert.deepEqual(stored.changes, old.changes, `changes after ${at}`);
+  }
+  const { days: out, changes: moved } = await asStored(pool);
+  assert.deepEqual(out.map((d) => [d.date.slice(0, 10), d.total, d.pq, d.classical, d.unreachable]), [['2026-12-01', 3, 1, 2, 0], ['2026-12-02', 3, 1, 1, 1], ['2026-12-03', 4, 3, 1, 0], ['2026-12-04', 4, 1, 2, 1]]);
+  assert.deepEqual(out[2].sectors, { banks: { total: 2, pq: 2 }, retail: { total: 2, pq: 1 } });
+  // b dropped out for a day and came back the same, which is not a change. Its later switch is.
+  assert.deepEqual(moved, ['2026-12-02T00:00:00.000Z a.example classical>pq', '2026-12-03T00:00:00.000Z c.example classical>pq', '2026-12-04T00:00:00.000Z a.example pq>classical', '2026-12-04T00:00:00.000Z b.example pq>classical', '2026-12-04T00:00:00.000Z d.example classical>pq']);
+});
+
+test('a scan that arrives out of order still leaves the stored changes right', async (t) => {
+  const pool = await fresh(t);
+  await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical')]), opts);
+  await saveScan(pool, scan('2026-12-05T00:00:00Z', [row('a.example', 'classical')]), opts);
+  assert.deepEqual((await asStored(pool)).changes, []);
+  // A scan from the 3rd turns up late. It makes two changes where there were none: one on the 3rd, one on the 5th.
+  await saveScan(pool, scan('2026-12-03T00:00:00Z', [row('a.example', 'pq')]), opts);
+  const stored = await asStored(pool);
+  assert.deepEqual(stored.changes, ['2026-12-03T00:00:00.000Z a.example classical>pq', '2026-12-05T00:00:00.000Z a.example pq>classical']);
+  assert.deepEqual(stored.changes, (await theOldWay(pool)).changes);
+  assert.deepEqual(stored.totals, (await theOldWay(pool)).totals);
+  assert.deepEqual(stored.days.map((d) => d.date.slice(0, 10)), ['2026-12-01', '2026-12-03', '2026-12-05'], 'history stays oldest first');
+});
+
+test('both tables can be rebuilt from the results alone, which is how the migration filled them', async (t) => {
+  const pool = await fresh(t);
+  await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical'), other('c.example', 'pq')]), TWO_SECTORS);
+  await saveScan(pool, scan('2026-12-02T00:00:00Z', [row('a.example', 'pq'), other('c.example', 'classical')]), TWO_SECTORS);
+  const before = await asStored(pool);
+  await pool.query('truncate run_totals, changes');
+  assert.deepEqual(await history(pool), []);
+  await pool.query('select write_run_totals(id) from runs');
+  await pool.query('select rebuild_changes(id) from checks');
+  const after = await asStored(pool);
+  assert.deepEqual(after.totals, before.totals);
+  assert.deepEqual(after.changes, before.changes);
+  assert.equal(after.changes.length, 2);
+});
+
+test('a run that was saved without its summary is filled in by the next save', async (t) => {
+  const pool = await fresh(t);
+  await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical')]), opts);
+  await saveScan(pool, scan('2026-12-02T00:00:00Z', [row('a.example', 'pq')]), opts);
+  // As if the second scan had been saved by the code from before these tables existed.
+  await pool.query(`delete from run_totals where run_id = (select max(id) from runs)`);
+  await pool.query('delete from changes');
+  assert.equal((await history(pool)).length, 1);
+
+  await saveScan(pool, scan('2026-12-03T00:00:00Z', [row('a.example', 'pq')]), opts);
+  const stored = await asStored(pool);
+  assert.deepEqual(stored.totals, (await theOldWay(pool)).totals);
+  assert.deepEqual(stored.changes, ['2026-12-02T00:00:00.000Z a.example classical>pq']);
+  assert.equal(stored.days.length, 3);
+});
+
+test('saving the same scan twice adds no totals and no changes, and a failed save leaves none', async (t) => {
+  const pool = await fresh(t);
+  await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical')]), opts);
+  const second = scan('2026-12-02T00:00:00Z', [row('a.example', 'pq')]);
+  await saveScan(pool, second, opts);
+  const before = await asStored(pool);
+  assert.equal((await saveScan(pool, second, opts)).saved, false);
+  assert.deepEqual((await asStored(pool)).totals, before.totals);
+  assert.deepEqual((await asStored(pool)).changes, before.changes);
+
+  // Break the totals step and the whole scan must go with it: no run, no results, no half-written summary.
+  await pool.query(`create or replace function write_run_totals(the_run bigint) returns void language plpgsql as $$ begin raise exception 'totals broke'; end $$`);
+  await assert.rejects(saveScan(pool, scan('2026-12-03T00:00:00Z', [row('a.example', 'classical')]), opts), /totals broke/);
+  assert.equal((await pool.query('select count(*)::int as n from runs')).rows[0].n, 2);
+  assert.deepEqual((await asStored(pool)).changes, before.changes);
+});
+
 test('a host keeps its history when its organization is renamed, and the old name is removed', async (t) => {
   const pool = await fresh(t);
   await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical', { name: 'Old Name' })]), opts);
@@ -223,10 +334,12 @@ test('with no token configured, saving is switched off', async (t) => {
 
 test('a database error is not shown to the caller', async (t) => {
   const pool = await fresh(t);
-  await pool.query('drop view run_counts; drop view outcome_changes; drop table results cascade');
+  // The table the history route reads is gone, so the query behind it fails.
+  await pool.query('drop table run_totals');
   const out = await createApi({ pool })({ method: 'GET', path: '/v1/checks/pq-key-exchange/history', headers: {} });
   assert.equal(out.status, 500);
-  assert.doesNotMatch(out.body, /results|relation|select/i);
+  assert.equal(out.headers['cache-control'], 'no-store');
+  assert.doesNotMatch(out.body, /run_totals|results|relation|select/i);
 });
 
 test('over HTTP: routes answer, HEAD has no body, and an oversized upload gets 413', async (t) => {
