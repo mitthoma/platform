@@ -8,6 +8,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createApi } from './api.ts';
 import { connect } from './db.ts';
 import { listener } from './http.ts';
+import { parseTokens } from './reports.ts';
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 
@@ -24,7 +25,10 @@ export function vercelHandler(env: Record<string, string | undefined> = process.
           .end(req.method === 'HEAD' ? undefined : JSON.stringify({ error: 'No database is connected to this deployment yet.' }));
         return;
       }
-      handler = listener(createApi({ pool: connect(env.DATABASE_URL, { max: 2 }), ingestToken: env.INGEST_TOKEN }));
+      // A badly written REPORT_TOKENS switches report writes off and says why in the log. Everything else keeps working.
+      let reportTokens = new Map<string, string>();
+      try { reportTokens = parseTokens(env.REPORT_TOKENS); } catch (err) { console.error((err as Error).message); }
+      handler = listener(createApi({ pool: connect(env.DATABASE_URL, { max: 2 }), ingestToken: env.INGEST_TOKEN, reportTokens }));
     }
     return handler(req, res);
   };
