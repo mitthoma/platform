@@ -29,7 +29,8 @@ export interface Options {
   reportTokens?: Map<string, string>;
 }
 
-const MAX_BODY = 2 * 1024 * 1024;
+/** The largest body any route takes. The Node adapter (http.ts) refuses a bigger one before it reaches here. */
+export const MAX_BODY = 2 * 1024 * 1024;
 const MAX_REPORT = 16 * 1024;
 
 // Nothing is kept by a browser or a CDN unless a route says so. An error, a
@@ -81,6 +82,27 @@ function sameToken(given: string, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+/** The token after "Bearer " in the authorization header, or '' when there is none. */
+const bearer = (request: Request): string => (request.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+
+/**
+ * The end of both write routes: parse the body, store it, and answer 201 for
+ * something new or 200 for something already held. A validation error says
+ * what was wrong with the body (422) and never carries database detail. Any
+ * other error is this end's, and goes to the 500 in the handler.
+ */
+async function save(body: string, store: (data: unknown) => Promise<{ saved: boolean }>): Promise<Response> {
+  let data: unknown;
+  try { data = JSON.parse(body); } catch { return fail(400, 'The body is not JSON.'); }
+  try {
+    const out = await store(data);
+    return json(out.saved ? 201 : 200, out);
+  } catch (err) {
+    if (err instanceof Error && !('code' in err)) return fail(422, err.message);
+    throw err;
+  }
+}
+
 export function createApi({ pool, ingestToken, reportTokens = new Map() }: Options) {
   async function get(path: string): Promise<Response> {
     if (path === '/health') {
@@ -112,24 +134,16 @@ export function createApi({ pool, ingestToken, reportTokens = new Map() }: Optio
   return async function handle(request: Request): Promise<Response> {
     const method = request.method.toUpperCase();
     const path = request.path.replace(/\/+$/, '') || '/';
+    // save() is awaited, not just returned, so a database error inside it is caught here and becomes the 500.
     try {
       if (method === 'GET' || method === 'HEAD') return unlessUnchanged(request, await get(path));
 
       if (method === 'POST' && path === `/v1/checks/${CHECK}/runs`) {
         if (!ingestToken) return fail(503, 'Saving scans is switched off here.');
-        const given = (request.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+        const given = bearer(request);
         if (!given || !sameToken(given, ingestToken)) return fail(401, 'Missing or wrong token.');
         if (!request.body || request.body.length > MAX_BODY) return fail(413, 'The scan is missing or larger than 2 MB.');
-        let scan: unknown;
-        try { scan = JSON.parse(request.body); } catch { return fail(400, 'The body is not JSON.'); }
-        try {
-          const out = await saveScan(pool, scan, { vantage: 'github-actions', source: 'scan' });
-          return json(out.saved ? 201 : 200, out);
-        } catch (err) {
-          // Validation errors say what was wrong with the file. They never include database detail.
-          if (err instanceof Error && !('code' in err)) return fail(422, err.message);
-          throw err;
-        }
+        return await save(request.body, (scan) => saveScan(pool, scan, { vantage: 'github-actions', source: 'scan' }));
       }
 
       const report = method === 'POST' ? path.match(/^\/v1\/products\/([^/]{1,60})\/reports$/) : null;
@@ -137,19 +151,11 @@ export function createApi({ pool, ingestToken, reportTokens = new Map() }: Optio
         const product = report[1];
         // The token is checked before anything is said about the product, so a caller without one learns nothing.
         const expected = reportTokens.get(product);
-        const given = (request.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+        const given = bearer(request);
         if (!given || !expected || !sameToken(given, expected)) return fail(401, 'Missing or wrong token for this product.');
         if (!isSlug(product) || !(await productExists(pool, product))) return fail(404, 'There is no such product.');
         if (!request.body || request.body.length > MAX_REPORT) return fail(413, 'The report is missing or larger than 16 KB.');
-        let body: unknown;
-        try { body = JSON.parse(request.body); } catch { return fail(400, 'The body is not JSON.'); }
-        try {
-          const out = await saveReport(pool, product, body);
-          return json(out.saved ? 201 : 200, out);
-        } catch (err) {
-          if (err instanceof Error && !('code' in err)) return fail(422, err.message);
-          throw err;
-        }
+        return await save(request.body, (report) => saveReport(pool, product, report));
       }
 
       return fail(405, 'That method is not supported here.');

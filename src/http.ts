@@ -2,9 +2,7 @@
 // module, and Vercel, can call.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Request, Response } from './api.ts';
-
-const MAX_BODY = 2 * 1024 * 1024;
+import { MAX_BODY, type Request, type Response } from './api.ts';
 
 export function listener(handle: (request: Request) => Promise<Response>) {
   return async (req: IncomingMessage, res: ServerResponse) => {
