@@ -48,7 +48,7 @@ export function validateScan(input: unknown): Scan {
   if (scan.results.length > MAX_RESULTS) throw new Error(`A scan may hold at most ${MAX_RESULTS} results.`);
 
   const seen = new Set<string>();
-  const results = scan.results.map((raw, i): ScanRow => {
+  const results = scan.results.map((raw: unknown, i): ScanRow => {
     const row = (raw ?? {}) as Record<string, unknown>;
     const where = `results[${i}]`;
     const host = typeof row.host === 'string' ? row.host.toLowerCase() : '';

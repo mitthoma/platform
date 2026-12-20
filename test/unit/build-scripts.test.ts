@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 // @ts-expect-error a plain JavaScript module with no types
 import { mayMigrate } from '../../scripts/may-migrate.mjs';
 
-const build = vi.hoisted(() => vi.fn(async () => ({})));
+const build = vi.hoisted(() => vi.fn(async (_options: Record<string, unknown>) => ({})));
 vi.mock('esbuild', () => ({ build }));
 const execFileSync = vi.hoisted(() => vi.fn());
 vi.mock('node:child_process', () => ({ execFileSync, default: { execFileSync } }));
@@ -52,7 +52,7 @@ describe('build-vercel', () => {
   function expectFunctionWritten() {
     expect(fsMock.rmSync).toHaveBeenCalledWith(OUT, { recursive: true, force: true });
     expect(fsMock.mkdirSync).toHaveBeenCalledWith(FN, { recursive: true });
-    const apiBuild = build.mock.calls.find(([o]) => (o as { outfile: string }).outfile === `${FN}/index.js`)![0] as Record<string, unknown>;
+    const apiBuild = build.mock.calls.find(([o]) => o.outfile === `${FN}/index.js`)![0];
     expect(apiBuild).toMatchObject({
       bundle: true, platform: 'node', target: 'node22', format: 'cjs', external: ['pg-native'],
       entryPoints: [`${ROOT}src/vercel.ts`], footer: { js: 'module.exports = module.exports.default;' },

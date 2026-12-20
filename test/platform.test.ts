@@ -218,7 +218,7 @@ test('a host keeps its history when its organization is renamed, and the old nam
   await saveScan(pool, scan('2026-12-02T00:00:00Z', [row('a.example', 'pq', { name: 'New Name' })]), opts);
   const out = await hostHistory(pool, 'A.EXAMPLE');
   assert.equal(out?.name, 'New Name');
-  assert.deepEqual(out?.answers.map((a) => a.status), ['classical', 'pq']);
+  assert.deepEqual(out?.answers.map((a: { status: string }) => a.status), ['classical', 'pq']);
   assert.deepEqual((await pool.query('select name from organizations')).rows, [{ name: 'New Name' }]);
   assert.equal(await hostHistory(pool, 'nobody.example'), null);
 });
@@ -361,7 +361,7 @@ test('over HTTP: routes answer, HEAD has no body, and an oversized upload gets 4
   const head = await fetch(`${base}/v1/checks`, { method: 'HEAD' });
   assert.equal(head.status, 200);
   assert.equal(await head.text(), '');
-  assert.equal((await (await fetch(`${base}/v1/hosts/a.example?x=1`)).json()).answers.length, 1, 'a query string does not change the address');
+  assert.equal(((await (await fetch(`${base}/v1/hosts/a.example?x=1`)).json()) as { answers: unknown[] }).answers.length, 1, 'a query string does not change the address');
   const tag = (await fetch(`${base}/v1/checks`)).headers.get('etag')!;
   const unchanged = await fetch(`${base}/v1/checks`, { headers: { 'if-none-match': tag } });
   assert.equal(unchanged.status, 304);
