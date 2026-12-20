@@ -4,10 +4,8 @@
 // and for the tracker, any saved scan. Whether that run went well is what the
 // reports routes are for. This only asks whether one arrived.
 
-import type pg from 'pg';
+import type { Queryable } from './db.ts';
 import { CHECK } from './tracker.ts';
-
-type Db = Pick<pg.Pool, 'query'>;
 
 /**
  * How many hours may pass after a product's last run before it counts as
@@ -51,7 +49,7 @@ export function judge(lastRun: Date | null, expectedHours: number | null, now: D
 }
 
 /** Every product, with its last run and whether it is later than expected. */
-export async function status(db: Db, now: Date = new Date()): Promise<ProductStatus[]> {
+export async function status(db: Queryable, now: Date = new Date()): Promise<ProductStatus[]> {
   // greatest() skips nulls, so a product with reports but no scans, or the reverse, still gets its newest.
   const out = await db.query<{ id: string; name: string; repo: string; last_run: Date | null }>(
     `select p.id, p.name, p.repo,

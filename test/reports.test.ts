@@ -1,26 +1,13 @@
 // Reports, against a real Postgres. Each test gets its own schema.
 
-import test from 'node:test';
+import { test } from 'vitest';
+import { databaseUrl, freshSchema } from './helpers/db.ts';
 import assert from 'node:assert/strict';
-import pg from 'pg';
-import { connect, migrate } from '../src/db.ts';
 import { createApi } from '../src/api.ts';
 import { vercelHandler } from '../src/vercel.ts';
 import { parseTokens, products, reports, saveReport, validateReport } from '../src/reports.ts';
 
-const URL_ = process.env.DATABASE_URL;
-if (!URL_) throw new Error('Set DATABASE_URL to a Postgres database the tests may create schemas in.');
-
-let counter = 0;
-async function fresh(t: { after: (fn: () => Promise<void>) => void }): Promise<pg.Pool> {
-  const schema = `r_${process.pid}_${Date.now()}_${counter++}`;
-  const admin = connect(URL_);
-  await admin.query(`create schema ${schema}`);
-  const pool = connect(URL_, { options: `-c search_path=${schema}` });
-  await migrate(pool);
-  t.after(async () => { await pool.end(); await admin.query(`drop schema ${schema} cascade`); await admin.end(); });
-  return pool;
-}
+const fresh = () => freshSchema('r');
 
 const NOW = new Date('2026-12-18T12:00:00Z');
 const GROUNDED = 'g'.repeat(32);
@@ -82,15 +69,15 @@ test('the token setting is read strictly', () => {
   try { parseTokens('grounded=tooshorttoken'); } catch (err) { assert.ok(!(err as Error).message.includes('tooshorttoken')); }
 });
 
-test('the products are there from the migrations, with no reports', async (t) => {
-  const pool = await fresh(t);
+test('the products are there from the migrations, with no reports', async () => {
+  const pool = await fresh();
   const list = await products(pool);
   assert.deepEqual(list.map((p) => p.id), ['agent-access-audit', 'datacentersnearme', 'grounded', 'nightshift', 'platform', 'pq-tracker']);
   assert.ok(list.every((p) => p.latest.length === 0 && p.repo.startsWith('https://github.com/mitthoma/')));
 });
 
-test('saving the same run twice keeps one row, and the newest of each kind is what a product shows', async (t) => {
-  const pool = await fresh(t);
+test('saving the same run twice keeps one row, and the newest of each kind is what a product shows', async () => {
+  const pool = await fresh();
   assert.equal((await saveReport(pool, 'grounded', evalRun('2026-12-16T08:17:00Z', { figures: { recallAt1: 0.89 } }), NOW)).saved, true);
   assert.equal((await saveReport(pool, 'grounded', evalRun('2026-12-17T08:17:00Z'), NOW)).saved, true);
   assert.equal((await saveReport(pool, 'grounded', evalRun('2026-12-17T08:17:00Z', { figures: { recallAt1: 0.1 } }), NOW)).saved, false, 'a resend changes nothing');
@@ -113,8 +100,8 @@ test('saving the same run twice keeps one row, and the newest of each kind is wh
   assert.equal(await reports(pool, 'no-such-product'), null);
 });
 
-test('the database itself refuses what the code should never send', async (t) => {
-  const pool = await fresh(t);
+test('the database itself refuses what the code should never send', async () => {
+  const pool = await fresh();
   const insert = (cols: string, values: string) => pool.query(`insert into reports (product_id, kind, ran_at, ok${cols}) values ('grounded', 'eval', now(), true${values})`);
   await assert.rejects(insert(', figures', `, '[1,2]'::jsonb`), /check/);
   await assert.rejects(insert(', url', `, 'http://example.com'`), /check/);
@@ -123,8 +110,8 @@ test('the database itself refuses what the code should never send', async (t) =>
   await assert.rejects(pool.query(`insert into products (id, name, repo) values ('x', 'x', 'https://example.com/x')`), /check/);
 });
 
-test('writing a report needs that product\'s own token', async (t) => {
-  const pool = await fresh(t);
+test('writing a report needs that product\'s own token', async () => {
+  const pool = await fresh();
   const api = createApi({ pool, reportTokens: tokens });
   const body = evalRun('2026-12-17T08:17:00Z');
 
@@ -151,8 +138,8 @@ test('writing a report needs that product\'s own token', async (t) => {
   assert.equal((await both({ method: 'POST', path: '/v1/checks/pq-key-exchange/runs', headers: { authorization: `Bearer ${GROUNDED}` }, body: '{}' })).status, 401);
 });
 
-test('a bad report is refused with the reason, and nothing is saved', async (t) => {
-  const pool = await fresh(t);
+test('a bad report is refused with the reason, and nothing is saved', async () => {
+  const pool = await fresh();
   const api = createApi({ pool, reportTokens: tokens });
   const notJson = await post(api, 'grounded', '{not json', GROUNDED);
   assert.deepEqual([notJson.status, JSON.parse(notJson.body).error], [400, 'The body is not JSON.']);
@@ -166,8 +153,8 @@ test('a bad report is refused with the reason, and nothing is saved', async (t) 
   assert.equal((await post(createApi({ pool }), 'grounded', evalRun('2026-12-17T08:17:00Z'), GROUNDED)).status, 401);
 });
 
-test('reading products and reports is public, cached, and says when there is no such product', async (t) => {
-  const pool = await fresh(t);
+test('reading products and reports is public, cached, and says when there is no such product', async () => {
+  const pool = await fresh();
   const api = createApi({ pool, reportTokens: tokens });
   await post(api, 'grounded', evalRun('2026-12-16T08:17:00Z'), GROUNDED);
   await post(api, 'grounded', evalRun('2026-12-17T08:17:00Z', { figures: { recallAt1: 0.95 } }), GROUNDED);
@@ -193,7 +180,7 @@ test('a badly written token setting switches report writes off and leaves the re
   const original = console.error;
   console.error = (message: string) => { errors.push(String(message)); };
   try {
-    const handler = vercelHandler({ DATABASE_URL: URL_, REPORT_TOKENS: 'grounded=tooshort' });
+    const handler = vercelHandler({ DATABASE_URL: databaseUrl(), REPORT_TOKENS: 'grounded=tooshort' });
     const call = (method: string, url: string, headers: Record<string, string> = {}, body = '') => new Promise<{ status: number; body: string }>((resolve) => {
       const req = Object.assign((async function* () { if (body) yield Buffer.from(body); })(), { method, url, headers });
       const res = { status: 0, writeHead(status: number) { this.status = status; return this; }, end(text?: string) { resolve({ status: this.status, body: text ?? '' }); } };

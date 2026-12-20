@@ -8,16 +8,29 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=1 \"test/*.test.ts\"",
+    "start": "node src/server.ts",
     "migrate": "node src/migrate.ts",
     "import:tracker": "node src/import-tracker.ts",
-    "start": "node src/server.ts"
+    "build": "node scripts/build-vercel.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --project platform",
+    "test:unit": "vitest run --project platform test/unit",
+    "test:watch": "vitest --project platform",
+    "test:coverage": "vitest run --project platform --coverage",
+    "test:infra": "vitest run --project infra",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "pg": "^8.13.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^22.20.8",
     "@types/pg": "^8.11.10",
-    "esbuild": "^0.25.12"
+    "@vitest/coverage-v8": "^5.1.2",
+    "esbuild": "^0.25.12",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.8",
+    "vitest": "^5.1.2"
   }
 }

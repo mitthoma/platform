@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import pg from 'pg';
 
+/** A pool, or one client checked out of it inside a transaction. */
 export type Db = pg.Pool | pg.PoolClient;
+/** Anything with pg's query(). Enough for a read or a single statement, and easy to stand in for in a test. */
+export type Queryable = Pick<pg.Pool, 'query'>;
 
 /**
  * pg 8 reads sslmode=prefer, require and verify-ca as verify-full: it checks

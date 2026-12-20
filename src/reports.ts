@@ -5,9 +5,7 @@
 // order, so "did last night's run, and how did it go" has one place to look
 // for every product, and a number that slides over a month can be seen.
 
-import type pg from 'pg';
-
-type Db = Pick<pg.Pool, 'query'>;
+import type { Queryable } from './db.ts';
 
 export interface Report {
   kind: string;
@@ -92,12 +90,12 @@ export function validateReport(input: unknown, now: Date = new Date()): Report {
   return { kind: r.kind, ranAt: new Date(r.ranAt).toISOString(), ok: r.ok, commit, url, costUsd, figures, note: text(r.note, 'note', 300) };
 }
 
-export async function productExists(db: Db, product: string): Promise<boolean> {
+export async function productExists(db: Queryable, product: string): Promise<boolean> {
   return (await db.query('select 1 from products where id = $1', [product])).rows.length === 1;
 }
 
 /** Saves a report. Sending the same run again changes nothing and says so. */
-export async function saveReport(db: Db, product: string, input: unknown, now: Date = new Date()): Promise<{ saved: boolean; product: string; kind: string; ranAt: string }> {
+export async function saveReport(db: Queryable, product: string, input: unknown, now: Date = new Date()): Promise<{ saved: boolean; product: string; kind: string; ranAt: string }> {
   const report = validateReport(input, now);
   const out = await db.query(
     `insert into reports (product_id, kind, ran_at, ok, commit_sha, url, cost_usd, figures, note)
@@ -120,7 +118,7 @@ const shape = (r: { kind: string; ran_at: Date; ok: boolean; commit_sha: string 
 });
 
 /** Every product, each with its newest report of every kind it has sent. */
-export async function products(db: Db) {
+export async function products(db: Queryable) {
   const list = await db.query<{ id: string; name: string; repo: string; live_url: string | null }>('select id, name, repo, live_url from products order by id');
   const newest = await db.query(
     `select distinct on (product_id, kind) product_id, kind, ran_at, ok, commit_sha, url, cost_usd, figures, note
@@ -138,7 +136,7 @@ export async function products(db: Db) {
 export const MAX_LISTED = 100;
 
 /** A product's reports, newest first, of one kind or of all. Null if there is no such product. */
-export async function reports(db: Db, product: string, kind?: string): Promise<Report[] | null> {
+export async function reports(db: Queryable, product: string, kind?: string): Promise<Report[] | null> {
   if (!(await productExists(db, product))) return null;
   const out = await db.query(
     `select kind, ran_at, ok, commit_sha, url, cost_usd, figures, note from reports

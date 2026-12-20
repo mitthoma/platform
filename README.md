@@ -26,7 +26,7 @@ Two rules are held by the database, not by the code that writes to it. A result 
 
 Reading that view means walking every result ever stored, so the answer is worked out once, when a scan is saved, and kept: the changes in one table, each scan's totals in another. The view stays as the definition, and a test holds the stored copy equal to it after every save, including a scan that turns up out of order. The history and changes routes read the two small tables.
 
-The schema is two files in [`db/migrations/`](db/migrations): the tables, then the stored totals and changes.
+The schema is in [`db/migrations/`](db/migrations), one file per change: the tables, the stored totals and changes, products and their reports, and the access audit's entry in the product list. [`docs/architecture.md`](docs/architecture.md) maps the code.
 
 ## The API
 
@@ -95,8 +95,31 @@ npm run migrate
 git clone https://github.com/mitthoma/pq-tracker ../pq-tracker
 npm run import:tracker -- ../pq-tracker     # loads every scan, then checks it against the tracker's own files
 npm start                                   # http://localhost:8787
-npm test                                    # needs DATABASE_URL; each test makes and drops its own schema
 ```
+
+## Development
+
+Node 22 (see `.nvmrc`) and a Postgres you can create schemas in. Nothing is compiled: Node runs the `.ts` files as they are.
+
+```bash
+npm ci
+export DATABASE_URL=postgres://user:password@localhost:5432/platform_test
+
+npm start                 # the API on http://localhost:8787 (run npm run migrate first)
+npm test                  # vitest: unit tests, plus the database tests, each in its own schema
+npm run test:unit         # only the unit tests in test/unit/, which need no database
+npm run test:watch        # vitest in watch mode
+npm run test:coverage     # with a coverage report in coverage/
+npm run test:e2e          # Playwright: starts the server twice and calls every route
+npm run typecheck         # tsc, no output
+npm run build             # the Vercel build: bundles the function into .vercel/output
+```
+
+`test:e2e` wipes and recreates a schema called `e2e` in the database `DATABASE_URL` names, and starts servers on ports 8797 and 8798 (`E2E_PORT` moves them). Point it at a scratch database, not one with data you want.
+
+The AWS template has its own tests, run with the root vitest: `npm ci` at the root, then `cd infra && npm ci && npm test`.
+
+CI runs Typecheck, Unit tests, E2E, Build, the tracker import and the AWS template on every pull request. Those are the required checks in [`.github/rulesets/main.json`](.github/rulesets/main.json).
 
 ## Deploy it for nothing: Vercel and Neon
 

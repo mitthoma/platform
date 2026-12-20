@@ -7,23 +7,21 @@
 // At the end it compares what the database now says with the tracker's own
 // data/history.json and data/changes.json, and fails if they disagree.
 
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type pg from 'pg';
 import { connect, migrate } from './db.ts';
 import { changes, history, saveDisputes, saveScan } from './tracker.ts';
-
-const git = (repo: string, args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+import { scanAt, scanCommits } from './tracker-git.ts';
 
 export async function importTracker(pool: pg.Pool, repo: string, log: (line: string) => void = console.log) {
   const sites = JSON.parse(fs.readFileSync(path.join(repo, 'data/sites.json'), 'utf8'));
   const sectors = sites.sectors.map((s: { id: string; name: string }) => ({ id: s.id, name: s.name }));
-  const commits = git(repo, ['log', '--reverse', '--format=%H', '--', 'data/latest.json']).split('\n').filter(Boolean);
+  const commits = scanCommits(repo);
 
   let saved = 0;
   for (const sha of commits) {
-    const scan = JSON.parse(git(repo, ['show', `${sha}:data/latest.json`]));
+    const scan = JSON.parse(scanAt(repo, sha));
     // The repository began with an empty placeholder file. That is not a scan.
     if (scan.scannedAt === null && Array.isArray(scan.results) && scan.results.length === 0) { log(`skipped placeholder (${sha.slice(0, 7)})`); continue; }
     const out = await saveScan(pool, scan, { vantage: 'github-actions', source: 'import', sectors });
@@ -40,10 +38,10 @@ export async function importTracker(pool: pg.Pool, repo: string, log: (line: str
   for (const day of theirs) {
     const got = mine.get(new Date(day.date).toISOString());
     if (!got) { problems.push(`history: no run for ${day.date}`); continue; }
-    for (const key of ['total', 'pq', 'classical', 'unreachable']) if (got[key] !== day[key]) problems.push(`history ${day.date}: ${key} is ${got[key]} here and ${day[key]} in the tracker`);
+    for (const key of ['total', 'pq', 'classical', 'unreachable'] as const) if (got[key] !== day[key]) problems.push(`history ${day.date}: ${key} is ${got[key]} here and ${day[key]} in the tracker`);
   }
   const firstListed = theirs.length ? new Date(theirs[0].date).toISOString() : '';
-  const line = (c: any) => `${new Date(c.date).toISOString()} ${c.host} ${c.from}>${c.to}`;
+  const line = (c: { date: string; host: string; from: string; to: string }) => `${new Date(c.date).toISOString()} ${c.host} ${c.from}>${c.to}`;
   const theirChanges = JSON.parse(fs.readFileSync(path.join(repo, 'data/changes.json'), 'utf8')).map(line).sort();
   const myChanges = (await changes(pool)).filter((c) => c.date > firstListed).map(line).sort();
   if (JSON.stringify(theirChanges) !== JSON.stringify(myChanges)) problems.push(`changes differ. tracker: ${JSON.stringify(theirChanges)} here: ${JSON.stringify(myChanges)}`);

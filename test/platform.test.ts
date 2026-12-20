@@ -1,44 +1,33 @@
 // Every test here runs against a real Postgres. Each test gets its own
 // schema, so they do not see each other's rows.
 
-import test from 'node:test';
+import { onTestFinished, test } from 'vitest';
+import { databaseUrl, freshSchema } from './helpers/db.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import pg from 'pg';
-import { connect, keepFullVerification, migrate } from '../src/db.ts';
+import { keepFullVerification, migrate } from '../src/db.ts';
 import http from 'node:http';
 import { createApi, sameTag } from '../src/api.ts';
 import { listener } from '../src/http.ts';
 import { vercelHandler } from '../src/vercel.ts';
 import { changes, history, hostHistory, latestScan, saveDisputes, saveScan, validateScan } from '../src/tracker.ts';
 
-const URL_ = process.env.DATABASE_URL;
-if (!URL_) throw new Error('Set DATABASE_URL to a Postgres database the tests may create schemas in.');
-
-let counter = 0;
-async function fresh(t: { after: (fn: () => Promise<void>) => void }): Promise<pg.Pool> {
-  const schema = `t_${process.pid}_${Date.now()}_${counter++}`;
-  const admin = connect(URL_);
-  await admin.query(`create schema ${schema}`);
-  const pool = connect(URL_, { options: `-c search_path=${schema}` });
-  await migrate(pool);
-  t.after(async () => { await pool.end(); await admin.query(`drop schema ${schema} cascade`); await admin.end(); });
-  return pool;
-}
+const fresh = () => freshSchema('t');
 
 const row = (host: string, status: string, extra: Record<string, unknown> = {}) => ({ sector: 'banks', name: host.split('.')[0], host, status, groups: status === 'pq' ? ['X25519MLKEM768'] : [], protocol: status === 'unreachable' ? null : 'TLSv1.3', refusal: status === 'classical' ? 'ERR_SSL_ALERT' : null, error: status === 'unreachable' ? 'ETIMEDOUT' : null, ...extra });
 const scan = (at: string, rows: unknown[]) => ({ scannedAt: at, scanner: { node: 'v24' }, results: rows });
 const opts = { vantage: 'github-actions', source: 'scan' as const, sectors: [{ id: 'banks', name: 'Banks' }] };
 
-test('migrations apply once and are recorded', async (t) => {
-  const pool = await fresh(t);
+test('migrations apply once and are recorded', async () => {
+  const pool = await fresh();
   assert.deepEqual(await migrate(pool), [], 'a second run applies nothing');
   const names = (await pool.query('select name from schema_migrations')).rows.map((r) => r.name);
   assert.deepEqual(names, fs.readdirSync(new URL('../db/migrations/', import.meta.url)).filter((f) => f.endsWith('.sql')).sort());
 });
 
-test('a migration that fails leaves nothing behind', async (t) => {
-  const pool = await fresh(t);
+test('a migration that fails leaves nothing behind', async () => {
+  const pool = await fresh();
   const dir = new URL(`file://${fs.mkdtempSync('/tmp/mig-')}/`);
   fs.writeFileSync(new URL('900_bad.sql', dir), 'create table half_done (id int); select nope from nowhere;');
   await assert.rejects(migrate(pool, dir), /900_bad\.sql failed and was rolled back/);
@@ -59,8 +48,8 @@ test('an address that asks for SSL keeps full certificate checks, and one that d
   ]) assert.equal(keepFullVerification(same), same);
 });
 
-test('the database itself refuses an answer the check does not define', async (t) => {
-  const pool = await fresh(t);
+test('the database itself refuses an answer the check does not define', async () => {
+  const pool = await fresh();
   await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'pq')]), opts);
   const run = (await pool.query('select id from runs')).rows[0].id;
   const asset = (await pool.query('select id from assets')).rows[0].id;
@@ -69,8 +58,8 @@ test('the database itself refuses an answer the check does not define', async (t
   await assert.rejects(pool.query(`insert into results (run_id, check_id, asset_id, outcome) values ($1, 'agent-access', $2, 'clean')`, [run, asset]), /foreign key/, 'a result cannot claim a different check than its run');
 });
 
-test('saving a scan stores one run and one result per host, and saving it again changes nothing', async (t) => {
-  const pool = await fresh(t);
+test('saving a scan stores one run and one result per host, and saving it again changes nothing', async () => {
+  const pool = await fresh();
   const s = scan('2026-12-01T00:00:00Z', [row('a.example', 'pq'), row('b.example', 'classical'), row('c.example', 'unreachable', { lastKnown: 'pq' })]);
   assert.deepEqual(await saveScan(pool, s, opts), { runId: 1, saved: true, results: 3 });
   assert.deepEqual(await saveScan(pool, s, opts), { runId: 1, saved: false, results: 0 });
@@ -79,8 +68,8 @@ test('saving a scan stores one run and one result per host, and saving it again 
   assert.deepEqual(latest?.results.map((r) => [r.host, r.status, r.groups.length, r.lastKnown]), [['a.example', 'pq', 1, undefined], ['b.example', 'classical', 0, undefined], ['c.example', 'unreachable', 0, 'pq']]);
 });
 
-test('a scan that fails part way saves nothing', async (t) => {
-  const pool = await fresh(t);
+test('a scan that fails part way saves nothing', async () => {
+  const pool = await fresh();
   await pool.query(`create function boom() returns trigger language plpgsql as $$ begin if new.outcome = 'classical' then raise exception 'boom'; end if; return new; end $$`);
   await pool.query('create trigger boom before insert on results for each row execute function boom()');
   await assert.rejects(saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'pq'), row('b.example', 'classical')]), opts), /boom/);
@@ -99,8 +88,8 @@ test('a bad file is refused before anything is written', async () => {
   assert.equal(validateScan(scan('2026-12-01T00:00:00Z', [row('A.Example', 'pq')])).results[0].host, 'a.example');
 });
 
-test('a change is a settled answer that differs from the last settled answer', async (t) => {
-  const pool = await fresh(t);
+test('a change is a settled answer that differs from the last settled answer', async () => {
+  const pool = await fresh();
   const days: Array<[string, string, string]> = [
     ['2026-12-01', 'classical', 'pq'], ['2026-12-02', 'unreachable', 'pq'], ['2026-12-03', 'classical', 'unreachable'],
     ['2026-12-04', 'pq', 'pq'], ['2026-12-05', 'unreachable', 'pq'], ['2026-12-06', 'classical', 'pq'],
@@ -139,8 +128,8 @@ async function asStored(pool: pg.Pool) {
 const other = (host: string, status: string) => row(host, status, { sector: 'retail' });
 const TWO_SECTORS = { ...opts, sectors: [{ id: 'banks', name: 'Banks' }, { id: 'retail', name: 'Retail' }] };
 
-test('totals and changes stored at save are exactly what the old way works out', async (t) => {
-  const pool = await fresh(t);
+test('totals and changes stored at save are exactly what the old way works out', async () => {
+  const pool = await fresh();
   const days: Array<[string, unknown[]]> = [
     ['2026-12-01T00:00:00Z', [row('a.example', 'classical'), row('b.example', 'pq'), other('c.example', 'classical')]],
     ['2026-12-02T00:00:00Z', [row('a.example', 'pq'), row('b.example', 'unreachable'), other('c.example', 'classical')]],
@@ -161,8 +150,8 @@ test('totals and changes stored at save are exactly what the old way works out',
   assert.deepEqual(moved, ['2026-12-02T00:00:00.000Z a.example classical>pq', '2026-12-03T00:00:00.000Z c.example classical>pq', '2026-12-04T00:00:00.000Z a.example pq>classical', '2026-12-04T00:00:00.000Z b.example pq>classical', '2026-12-04T00:00:00.000Z d.example classical>pq']);
 });
 
-test('a scan that arrives out of order still leaves the stored changes right', async (t) => {
-  const pool = await fresh(t);
+test('a scan that arrives out of order still leaves the stored changes right', async () => {
+  const pool = await fresh();
   await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical')]), opts);
   await saveScan(pool, scan('2026-12-05T00:00:00Z', [row('a.example', 'classical')]), opts);
   assert.deepEqual((await asStored(pool)).changes, []);
@@ -175,8 +164,8 @@ test('a scan that arrives out of order still leaves the stored changes right', a
   assert.deepEqual(stored.days.map((d) => d.date.slice(0, 10)), ['2026-12-01', '2026-12-03', '2026-12-05'], 'history stays oldest first');
 });
 
-test('both tables can be rebuilt from the results alone, which is how the migration filled them', async (t) => {
-  const pool = await fresh(t);
+test('both tables can be rebuilt from the results alone, which is how the migration filled them', async () => {
+  const pool = await fresh();
   await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical'), other('c.example', 'pq')]), TWO_SECTORS);
   await saveScan(pool, scan('2026-12-02T00:00:00Z', [row('a.example', 'pq'), other('c.example', 'classical')]), TWO_SECTORS);
   const before = await asStored(pool);
@@ -190,8 +179,8 @@ test('both tables can be rebuilt from the results alone, which is how the migrat
   assert.equal(after.changes.length, 2);
 });
 
-test('a run that was saved without its summary is filled in by the next save', async (t) => {
-  const pool = await fresh(t);
+test('a run that was saved without its summary is filled in by the next save', async () => {
+  const pool = await fresh();
   await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical')]), opts);
   await saveScan(pool, scan('2026-12-02T00:00:00Z', [row('a.example', 'pq')]), opts);
   // As if the second scan had been saved by the code from before these tables existed.
@@ -206,8 +195,8 @@ test('a run that was saved without its summary is filled in by the next save', a
   assert.equal(stored.days.length, 3);
 });
 
-test('saving the same scan twice adds no totals and no changes, and a failed save leaves none', async (t) => {
-  const pool = await fresh(t);
+test('saving the same scan twice adds no totals and no changes, and a failed save leaves none', async () => {
+  const pool = await fresh();
   await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical')]), opts);
   const second = scan('2026-12-02T00:00:00Z', [row('a.example', 'pq')]);
   await saveScan(pool, second, opts);
@@ -223,19 +212,19 @@ test('saving the same scan twice adds no totals and no changes, and a failed sav
   assert.deepEqual((await asStored(pool)).changes, before.changes);
 });
 
-test('a host keeps its history when its organization is renamed, and the old name is removed', async (t) => {
-  const pool = await fresh(t);
+test('a host keeps its history when its organization is renamed, and the old name is removed', async () => {
+  const pool = await fresh();
   await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical', { name: 'Old Name' })]), opts);
   await saveScan(pool, scan('2026-12-02T00:00:00Z', [row('a.example', 'pq', { name: 'New Name' })]), opts);
   const out = await hostHistory(pool, 'A.EXAMPLE');
   assert.equal(out?.name, 'New Name');
-  assert.deepEqual(out?.answers.map((a) => a.status), ['classical', 'pq']);
+  assert.deepEqual(out?.answers.map((a: { status: string }) => a.status), ['classical', 'pq']);
   assert.deepEqual((await pool.query('select name from organizations')).rows, [{ name: 'New Name' }]);
   assert.equal(await hostHistory(pool, 'nobody.example'), null);
 });
 
-test('a dispute flags a result the second network contradicts and leaves the result alone', async (t) => {
-  const pool = await fresh(t);
+test('a dispute flags a result the second network contradicts and leaves the result alone', async () => {
+  const pool = await fresh();
   await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'classical'), row('b.example', 'pq'), row('c.example', 'pq')]), opts);
   const d = (host: string, seen: string) => ({ host, seen, from: 'a second network', date: '2026-12-01', note: `second network saw ${seen}` });
   assert.deepEqual(await saveDisputes(pool, [d('a.example', 'pq'), d('b.example', 'classical'), d('c.example', 'pq'), d('gone.example', 'pq')]), { saved: 3, unknownHosts: ['gone.example'] });
@@ -244,8 +233,8 @@ test('a dispute flags a result the second network contradicts and leaves the res
   await assert.rejects(saveDisputes(pool, [d('a.example', 'perhaps')]), /foreign key/);
 });
 
-test('the API serves what was saved, and only saves with the right token', async (t) => {
-  const pool = await fresh(t);
+test('the API serves what was saved, and only saves with the right token', async () => {
+  const pool = await fresh();
   const api = createApi({ pool, ingestToken: 'correct-horse' });
   const get = async (path: string) => { const r = await api({ method: 'GET', path, headers: {} }); return { status: r.status, body: JSON.parse(r.body), headers: r.headers }; };
   const post = (body: string, token?: string) => api({ method: 'POST', path: '/v1/checks/pq-key-exchange/runs', headers: token ? { authorization: `Bearer ${token}` } : {}, body });
@@ -277,8 +266,8 @@ test('the API serves what was saved, and only saves with the right token', async
   assert.equal((await api({ method: 'DELETE', path: '/v1/checks', headers: {} })).status, 405);
 });
 
-test('reads may be kept by a browser and a CDN, and everything else is kept by no one', async (t) => {
-  const pool = await fresh(t);
+test('reads may be kept by a browser and a CDN, and everything else is kept by no one', async () => {
+  const pool = await fresh();
   const api = createApi({ pool, ingestToken: 'tok' });
   await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'pq')]), opts);
   const get = (path: string, headers: Record<string, string> = {}) => api({ method: 'GET', path, headers });
@@ -309,8 +298,8 @@ test('reads may be kept by a browser and a CDN, and everything else is kept by n
   }
 });
 
-test('a caller who already holds the answer is told so, until the answer changes', async (t) => {
-  const pool = await fresh(t);
+test('a caller who already holds the answer is told so, until the answer changes', async () => {
+  const pool = await fresh();
   const api = createApi({ pool });
   await saveScan(pool, scan('2026-12-01T00:00:00Z', [row('a.example', 'pq')]), opts);
   const latest = (tag?: string) => api({ method: 'GET', path: '/v1/checks/pq-key-exchange/latest', headers: tag ? { 'if-none-match': tag } : {} });
@@ -340,14 +329,14 @@ test('a caller who already holds the answer is told so, until the answer changes
   assert.equal(sameTag('', tag), false);
 });
 
-test('with no token configured, saving is switched off', async (t) => {
-  const pool = await fresh(t);
+test('with no token configured, saving is switched off', async () => {
+  const pool = await fresh();
   const out = await createApi({ pool })({ method: 'POST', path: '/v1/checks/pq-key-exchange/runs', headers: { authorization: 'Bearer anything' }, body: '{}' });
   assert.equal(out.status, 503);
 });
 
-test('a database error is not shown to the caller', async (t) => {
-  const pool = await fresh(t);
+test('a database error is not shown to the caller', async () => {
+  const pool = await fresh();
   // The table the history route reads is gone, so the query behind it fails.
   await pool.query('drop table run_totals');
   const out = await createApi({ pool })({ method: 'GET', path: '/v1/checks/pq-key-exchange/history', headers: {} });
@@ -356,10 +345,10 @@ test('a database error is not shown to the caller', async (t) => {
   assert.doesNotMatch(out.body, /run_totals|results|relation|select/i);
 });
 
-test('over HTTP: routes answer, HEAD has no body, and an oversized upload gets 413', async (t) => {
-  const pool = await fresh(t);
+test('over HTTP: routes answer, HEAD has no body, and an oversized upload gets 413', async () => {
+  const pool = await fresh();
   const server = http.createServer(listener(createApi({ pool, ingestToken: 'tok' }))).listen(0);
-  t.after(() => new Promise<void>((done) => server.close(() => done())));
+  onTestFinished(() => new Promise<void>((done) => server.close(() => done())));
   const base = `http://localhost:${(server.address() as { port: number }).port}`;
   const runs = `${base}/v1/checks/pq-key-exchange/runs`;
   const auth = { authorization: 'Bearer tok' };
@@ -372,7 +361,7 @@ test('over HTTP: routes answer, HEAD has no body, and an oversized upload gets 4
   const head = await fetch(`${base}/v1/checks`, { method: 'HEAD' });
   assert.equal(head.status, 200);
   assert.equal(await head.text(), '');
-  assert.equal((await (await fetch(`${base}/v1/hosts/a.example?x=1`)).json()).answers.length, 1, 'a query string does not change the address');
+  assert.equal(((await (await fetch(`${base}/v1/hosts/a.example?x=1`)).json()) as { answers: unknown[] }).answers.length, 1, 'a query string does not change the address');
   const tag = (await fetch(`${base}/v1/checks`)).headers.get('etag')!;
   const unchanged = await fetch(`${base}/v1/checks`, { headers: { 'if-none-match': tag } });
   assert.equal(unchanged.status, 304);
@@ -380,10 +369,10 @@ test('over HTTP: routes answer, HEAD has no body, and an oversized upload gets 4
   assert.equal(big.headers.get('cache-control'), 'no-store');
 });
 
-test('on Vercel with no database attached, every address says so with a 503, and works once it is set', async (t) => {
+test('on Vercel with no database attached, every address says so with a 503, and works once it is set', async () => {
   const env: Record<string, string | undefined> = {};
   const server = http.createServer(vercelHandler(env)).listen(0);
-  t.after(() => new Promise<void>((done) => server.close(() => done())));
+  onTestFinished(() => new Promise<void>((done) => server.close(() => done())));
   const base = `http://localhost:${(server.address() as { port: number }).port}`;
 
   const before = await fetch(`${base}/health`);
@@ -393,6 +382,6 @@ test('on Vercel with no database attached, every address says so with a 503, and
   assert.equal(head.status, 503);
   assert.equal(await head.text(), '');
 
-  env.DATABASE_URL = URL_;
+  env.DATABASE_URL = databaseUrl();
   assert.equal((await fetch(`${base}/health`)).status, 200, 'the missing-database answer is not remembered');
 });
