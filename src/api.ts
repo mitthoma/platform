@@ -6,6 +6,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type pg from 'pg';
 import { changes, history, hostHistory, latestScan, saveScan, CHECK } from './tracker.ts';
 import { isSlug, productExists, products, reports, saveReport } from './reports.ts';
+import { status } from './status.ts';
 
 export interface Request {
   method: string;
@@ -107,6 +108,7 @@ export function createApi({ pool, ingestToken, reportTokens = new Map() }: Optio
       return out ? read(out) : fail(404, 'That host is not tracked.');
     }
     if (path === '/v1/products') return read(await products(pool));
+    if (path === '/v1/status') return read(await status(pool));
     const listed = path.match(/^\/v1\/products\/([a-z0-9-]{1,40})\/reports(?:\/([a-z0-9-]{1,40}))?$/);
     if (listed) {
       const out = await reports(pool, listed[1], listed[2]);
