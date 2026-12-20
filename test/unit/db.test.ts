@@ -7,8 +7,19 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-const Pool = vi.hoisted(() => vi.fn(function (this: { config: unknown }, config: unknown) { this.config = config; }));
-vi.mock('pg', () => ({ default: { Pool } }));
+// Every pool made, by its config. pg.Pool is a class, so the stand-in is one too.
+const pools = vi.hoisted(() => [] as unknown[]);
+vi.mock('pg', () => ({
+  default: {
+    Pool: class {
+      readonly config: unknown;
+      constructor(config: unknown) {
+        this.config = config;
+        pools.push(config);
+      }
+    },
+  },
+}));
 
 const { connect, keepFullVerification, migrate, transaction } = await import('../../src/db.ts');
 
@@ -42,29 +53,29 @@ describe('keepFullVerification', () => {
 });
 
 describe('connect', () => {
-  beforeEach(() => Pool.mockClear());
+  beforeEach(() => { pools.length = 0; });
 
   test('needs an address or a host', () => {
     vi.stubEnv('DATABASE_URL', '');
     expect(() => connect()).toThrow('DATABASE_URL is not set.');
     expect(() => connect('')).toThrow('DATABASE_URL is not set.');
-    expect(Pool).not.toHaveBeenCalled();
+    expect(pools).toEqual([]);
   });
 
   test('reads DATABASE_URL by default, rewrites sslmode, and holds at most four connections', () => {
     vi.stubEnv('DATABASE_URL', 'postgres://u:p@h/db?sslmode=require');
     connect();
-    expect(Pool).toHaveBeenCalledWith({ connectionString: 'postgres://u:p@h/db?sslmode=verify-full', max: 4 });
+    expect(pools).toEqual([{ connectionString: 'postgres://u:p@h/db?sslmode=verify-full', max: 4 }]);
   });
 
   test('takes an address and options, which win over the defaults', () => {
     connect('postgres://u:p@h/db', { max: 2, options: '-c search_path=x' });
-    expect(Pool).toHaveBeenCalledWith({ connectionString: 'postgres://u:p@h/db', max: 2, options: '-c search_path=x' });
+    expect(pools).toEqual([{ connectionString: 'postgres://u:p@h/db', max: 2, options: '-c search_path=x' }]);
   });
 
   test('takes a host and no address, as the Lambda does', () => {
     connect('', { host: 'db.internal', user: 'u' });
-    expect(Pool).toHaveBeenCalledWith({ connectionString: undefined, max: 4, host: 'db.internal', user: 'u' });
+    expect(pools).toEqual([{ connectionString: undefined, max: 4, host: 'db.internal', user: 'u' }]);
   });
 });
 

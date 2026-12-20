@@ -27,8 +27,9 @@ test.describe('POST /v1/checks/pq-key-exchange/runs', () => {
     expect((await request.get('/v1/hosts/w1.example')).status()).toBe(404);
   });
 
+  // A body that is not JSON is sent as bytes: Playwright would encode a string as a JSON string.
   test('a body that is not JSON is a 400, an empty one a 413', async ({ request }) => {
-    const notJson = await request.post(RUNS, { headers: { ...bearer(INGEST_TOKEN), 'content-type': 'application/json' }, data: '{not json' });
+    const notJson = await request.post(RUNS, { headers: { ...bearer(INGEST_TOKEN), 'content-type': 'application/json' }, data: Buffer.from('{not json') });
     expect([notJson.status(), await notJson.json()]).toEqual([400, { error: 'The body is not JSON.' }]);
     const empty = await request.post(RUNS, { headers: bearer(INGEST_TOKEN) });
     expect([empty.status(), await empty.json()]).toEqual([413, { error: 'The scan is missing or larger than 2 MB.' }]);
@@ -121,7 +122,7 @@ test.describe('POST /v1/products/<product>/reports', () => {
     expect([empty.status(), await empty.json()]).toEqual([413, { error: 'The report is missing or larger than 16 KB.' }]);
     const big = await request.post(path('grounded'), { headers: bearer(GROUNDED_TOKEN), data: { ...body, note: 'x'.repeat(17_000) } });
     expect(big.status()).toBe(413);
-    const notJson = await request.post(path('grounded'), { headers: { ...bearer(GROUNDED_TOKEN), 'content-type': 'application/json' }, data: '{' });
+    const notJson = await request.post(path('grounded'), { headers: { ...bearer(GROUNDED_TOKEN), 'content-type': 'application/json' }, data: Buffer.from('{') });
     expect([notJson.status(), await notJson.json()]).toEqual([400, { error: 'The body is not JSON.' }]);
   });
 
