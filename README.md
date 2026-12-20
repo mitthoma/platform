@@ -26,7 +26,7 @@ Two rules are held by the database, not by the code that writes to it. A result 
 
 Reading that view means walking every result ever stored, so the answer is worked out once, when a scan is saved, and kept: the changes in one table, each scan's totals in another. The view stays as the definition, and a test holds the stored copy equal to it after every save, including a scan that turns up out of order. The history and changes routes read the two small tables.
 
-The schema is two files in [`db/migrations/`](db/migrations): the tables, then the stored totals and changes.
+The schema is in [`db/migrations/`](db/migrations), one file per change: the tables, the stored totals and changes, products and their reports, and the access audit's entry in the product list. [`docs/architecture.md`](docs/architecture.md) maps the code.
 
 ## The API
 
