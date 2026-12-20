@@ -43,11 +43,15 @@ export default defineConfig({
       include: ['src/**/*.ts', 'scripts/**/*.mjs'],
       reporter: ['text', 'html', 'json-summary', 'lcov'],
       reportsDirectory: 'coverage',
+      // Two points under what the suite reached when these were set (lines 96.4, statements 97.0,
+      // functions 98.8, branches 96.9), so a change that drops coverage fails CI. Raise them as coverage
+      // goes up. The uncovered lines are mostly import-tracker's command-line block, which the
+      // "Import the tracker's real history" job runs for real.
       thresholds: {
-        lines: 80,
-        statements: 80,
-        functions: 80,
-        branches: 75,
+        lines: 94,
+        statements: 95,
+        functions: 96,
+        branches: 94,
       },
     },
   },
