@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import path from 'node:path';
-import test from 'node:test';
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { onTestFinished, test } from 'vitest';
 // @ts-expect-error a plain JavaScript module with no types
 import { mayMigrate } from '../scripts/may-migrate.mjs';
 
 const BASE = process.env.DATABASE_URL ?? 'postgres://platform:platform@localhost:5432/platform_test';
-const SCRIPT = path.join(import.meta.dirname, '../scripts/build-vercel.mjs');
+const SCRIPT = fileURLToPath(new URL('../scripts/build-vercel.mjs', import.meta.url));
 
 test('only a production build, or a machine that is not a build machine, may migrate', () => {
   assert.equal(mayMigrate({}).run, true, 'a laptop');
@@ -20,11 +21,11 @@ test('only a production build, or a machine that is not a build machine, may mig
   assert.match(mayMigrate({ VERCEL: '1', VERCEL_ENV: 'preview' }).why, /preview build/);
 });
 
-test('a preview build leaves the database untouched, and the production build then migrates it', async (t) => {
-  const schema = `build_${process.pid}`;
+test('a preview build leaves the database untouched, and the production build then migrates it', async () => {
+  const schema = `build_${randomUUID().replaceAll('-', '')}`;
   const admin = new pg.Client({ connectionString: BASE });
   await admin.connect();
-  t.after(async () => { await admin.query(`drop schema if exists ${schema} cascade`); await admin.end(); });
+  onTestFinished(async () => { await admin.query(`drop schema if exists ${schema} cascade`); await admin.end(); });
   await admin.query(`drop schema if exists ${schema} cascade`);
   await admin.query(`create schema ${schema}`);
   const url = new URL(BASE);

@@ -7,7 +7,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test \"test/*.test.ts\"",
+    "test": "cd .. && vitest run --project infra",
     "synth": "node app.ts",
     "deploy": "cdk deploy"
   },

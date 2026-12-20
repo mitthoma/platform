@@ -1,9 +1,8 @@
 // Status, and the issue check that reads it. The database tests get their own schema each.
 
-import test from 'node:test';
+import { test } from 'vitest';
+import { freshSchema } from './helpers/db.ts';
 import assert from 'node:assert/strict';
-import pg from 'pg';
-import { connect, migrate } from '../src/db.ts';
 import { createApi } from '../src/api.ts';
 import { saveReport } from '../src/reports.ts';
 import { EXPECTED_HOURS, judge, status } from '../src/status.ts';
@@ -11,19 +10,7 @@ import { saveScan } from '../src/tracker.ts';
 // @ts-expect-error a plain JavaScript module with no types
 import { issueBody, plan, run, titleFor } from '../scripts/stale-issues.mjs';
 
-const URL_ = process.env.DATABASE_URL;
-if (!URL_) throw new Error('Set DATABASE_URL to a Postgres database the tests may create schemas in.');
-
-let counter = 0;
-async function fresh(t: { after: (fn: () => Promise<void>) => void }): Promise<pg.Pool> {
-  const schema = `s_${process.pid}_${Date.now()}_${counter++}`;
-  const admin = connect(URL_);
-  await admin.query(`create schema ${schema}`);
-  const pool = connect(URL_, { options: `-c search_path=${schema}` });
-  await migrate(pool);
-  t.after(async () => { await pool.end(); await admin.query(`drop schema ${schema} cascade`); await admin.end(); });
-  return pool;
-}
+const fresh = () => freshSchema('s');
 
 const NOW = new Date('2026-12-18T12:00:00Z');
 const hoursBefore = (date: Date, hours: number) => new Date(date.getTime() - hours * 3600 * 1000);
@@ -42,8 +29,8 @@ test('a run is late once more than its allowed hours have passed, and not a mome
   assert.equal(EXPECTED_HOURS['pq-tracker'], 36, 'the tracker scans daily');
 });
 
-test('status takes the newest of a product\'s reports and, for the tracker, its scans', async (t) => {
-  const pool = await fresh(t);
+test('status takes the newest of a product\'s reports and, for the tracker, its scans', async () => {
+  const pool = await fresh();
   // The tracker's scan is 40 hours old: late.
   await saveScan(pool, scan(hoursBefore(NOW, 40)), scanOpts);
   // grounded's newest report is recent, even though an older one failed.
@@ -67,8 +54,8 @@ test('status takes the newest of a product\'s reports and, for the tracker, its 
   assert.equal((await status(pool, NOW)).find((p) => p.id === 'pq-tracker')!.late, false);
 });
 
-test('the status route is public and cached like the other reads', async (t) => {
-  const pool = await fresh(t);
+test('the status route is public and cached like the other reads', async () => {
+  const pool = await fresh();
   const api = createApi({ pool });
   await saveScan(pool, scan(hoursBefore(new Date(), 2)), scanOpts);
   const out = await api({ method: 'GET', path: '/v1/status', headers: {} });
