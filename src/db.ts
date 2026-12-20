@@ -6,9 +6,23 @@ import pg from 'pg';
 
 export type Db = pg.Pool | pg.PoolClient;
 
+/**
+ * pg 8 reads sslmode=prefer, require and verify-ca as verify-full: it checks
+ * the server's certificate and that it was issued for that host. pg 9 will give
+ * them their libpq meaning, where require encrypts but checks neither, and pg
+ * warns about that on every connection. Neon's address says require. Writing it
+ * as verify-full keeps today's check through an upgrade and ends the warning.
+ * An address with no sslmode, like a Postgres on a laptop, is left alone, and
+ * so is one that asks for libpq's meaning on purpose.
+ */
+export function keepFullVerification(url: string): string {
+  if (/[?&]uselibpqcompat=true(?=&|#|$)/.test(url)) return url;
+  return url.replace(/([?&]sslmode=)(prefer|require|verify-ca)(?=&|#|$)/, '$1verify-full');
+}
+
 export function connect(url: string = process.env.DATABASE_URL ?? '', options: pg.PoolConfig = {}): pg.Pool {
   if (!url && !options.host) throw new Error('DATABASE_URL is not set.');
-  return new pg.Pool({ connectionString: url || undefined, max: 4, ...options });
+  return new pg.Pool({ connectionString: url ? keepFullVerification(url) : undefined, max: 4, ...options });
 }
 
 /** Runs `work` in a transaction. Any error rolls everything back. */

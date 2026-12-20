@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import pg from 'pg';
-import { connect, migrate } from '../src/db.ts';
+import { connect, keepFullVerification, migrate } from '../src/db.ts';
 import http from 'node:http';
 import { createApi, sameTag } from '../src/api.ts';
 import { listener } from '../src/http.ts';
@@ -43,6 +43,20 @@ test('a migration that fails leaves nothing behind', async (t) => {
   fs.writeFileSync(new URL('900_bad.sql', dir), 'create table half_done (id int); select nope from nowhere;');
   await assert.rejects(migrate(pool, dir), /900_bad\.sql failed and was rolled back/);
   assert.equal((await pool.query(`select to_regclass('half_done') as t`)).rows[0].t, null);
+});
+
+test('an address that asks for SSL keeps full certificate checks, and one that does not is left alone', () => {
+  const neon = 'postgresql://u:p@ep-x.neon.tech/neondb?sslmode=require&channel_binding=require';
+  assert.equal(keepFullVerification(neon), 'postgresql://u:p@ep-x.neon.tech/neondb?sslmode=verify-full&channel_binding=require');
+  assert.equal(keepFullVerification('postgres://u:p@h/db?sslmode=prefer'), 'postgres://u:p@h/db?sslmode=verify-full');
+  assert.equal(keepFullVerification('postgres://u:p@h/db?a=1&sslmode=verify-ca'), 'postgres://u:p@h/db?a=1&sslmode=verify-full');
+  for (const same of [
+    'postgres://postgres:postgres@localhost:5432/platform_test',
+    'postgres://u:p@h/db?sslmode=disable',
+    'postgres://u:p@h/db?sslmode=verify-full',
+    'postgres://u:p@h/db?sslmode=no-verify',
+    'postgres://u:p@h/db?uselibpqcompat=true&sslmode=require',
+  ]) assert.equal(keepFullVerification(same), same);
 });
 
 test('the database itself refuses an answer the check does not define', async (t) => {

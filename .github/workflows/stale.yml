@@ -1,0 +1,38 @@
+name: Late products
+
+# Reads /v1/status from the deployed platform and keeps one open issue for
+# each product that is late, closing it once the product catches up.
+# The platform's address comes from the repository variable PLATFORM_URL.
+# Without it, the job is skipped.
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# Two runs at once could both see no issue and both open one.
+concurrency:
+  group: late-products
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Open or close late-product issues
+    if: ${{ vars.PLATFORM_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/stale-issues.mjs
+        env:
+          PLATFORM_URL: ${{ vars.PLATFORM_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

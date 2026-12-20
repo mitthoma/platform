@@ -6,7 +6,7 @@ Each of those started as files in git and a scheduled job. That works until you 
 
 ## Status
 
-The tracker's layer is complete: every scan it has ever committed is in Postgres, and the API serves it. Every product can also send a report after each scheduled job, and the API says when each last ran and how it went. The audit's layer has tables and nothing writing to them yet. It runs on Vercel and Neon. The tracker site still reads its own files. There are two ways to deploy: free on Vercel and Neon, or sealed off on AWS for about $20 to $25 a month.
+The tracker's layer is complete: every scan it has ever committed is in Postgres, and the API serves it. Every product can also send a report after each scheduled job, and the API says when each last ran, how it went, and whether it is late. Grounded and the access audit send reports. The tracker sends its scans. The audit's findings have tables and nothing writing to them yet. It runs on Vercel and Neon. The tracker site reads this API when it is given the address, and falls back to its own files when it is not or the API does not answer. There are two ways to deploy: free on Vercel and Neon, or sealed off on AWS for about $20 to $25 a month.
 
 ## The shape
 
@@ -42,6 +42,7 @@ Public, read-only, JSON.
 | `GET /v1/products` | Every product, with its newest report of each kind |
 | `GET /v1/products/<product>/reports` | That product's last 100 reports, newest first |
 | `GET /v1/products/<product>/reports/<kind>` | The same, for one kind of job |
+| `GET /v1/status` | Every product's last run, and whether it is later than expected |
 | `GET /health` | Whether the database answers |
 
 Two addresses write. Each needs a token, checks every field before touching the database, and saving the same thing twice changes nothing.
@@ -65,9 +66,17 @@ curl -X POST "$PLATFORM_URL/v1/products/grounded/reports" \
 
 Each product has its own token, and a token writes for that product only. They are one setting on the server, `REPORT_TOKENS`, written `grounded=<token>,nightshift=<token>`. A product with no token there cannot be written to. A token under 24 characters switches report writes off and says so in the log. Products themselves are added by a migration, not by a sender.
 
+### Late products
+
+`/v1/status` gives each product's last run: the newest report of any kind, and for the tracker, the newest scan. A product is late when more hours have passed since then than it is allowed. The allowance is in [`src/status.ts`](src/status.ts): 36 hours for the tracker, Grounded and the access audit, which each run once a day, so one missed run and some slack. A product with an allowance that has never sent anything is late. A product with none is never late: nightshift runs when there is work, and the rest send nothing yet. Give one an allowance when it starts reporting on a schedule.
+
+Whether a run went well is not the question here. A job that fails every night but reports it is on time. The reports routes say how it went.
+
+[`.github/workflows/stale.yml`](.github/workflows/stale.yml) reads the status every six hours. For each late product it opens one issue, titled `<product> is late`, and does not open another while that one is open. When the product catches up it comments and closes it. It needs the repository variable `PLATFORM_URL` set to the deployed address. Without it, the job is skipped.
+
 ### How long an answer is kept
 
-The data changes when a scan is saved, about once a day, so the five read addresses may be remembered. A browser keeps an answer for one minute. The CDN in front of the function keeps it for five, and for five more may hand out the old one while it fetches a new one. Worst case, a newly saved scan goes unseen for about ten minutes. In return, a read the CDN can answer runs no function and no query.
+The data changes when a scan or a report is saved, a few times a day, so the read addresses may be remembered. A browser keeps an answer for one minute. The CDN in front of the function keeps it for five, and for five more may hand out the old one while it fetches a new one. Worst case, a newly saved scan goes unseen for about ten minutes, and so does a product turning late. In return, a read the CDN can answer runs no function and no query.
 
 Every read answer carries an `ETag`. Send it back as `If-None-Match` and an unchanged answer comes back as an empty `304`.
 
@@ -159,10 +168,9 @@ To take it down: turn off deletion protection on the database in the console, th
 ## Not built yet
 
 - Nothing writes findings. The table is there for the access audit's results.
-- No product sends a report yet. The address is here; each repo's job has to call it.
+- nightshift and Data Centers Near Me send no reports yet. The address is here; each repo's job has to call it.
 - A page that shows the reports. Today they are JSON.
 - Reports on the AWS setup. The Lambda reads them and has no token setting, so it refuses every write.
-- The tracker site still reads files from git. Switching it to this API is its own change.
 - The history's breakdown of why sites said no is not reproduced. The raw refusal for every result is stored.
 
 Mitchell Thomas
