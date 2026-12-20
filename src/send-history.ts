@@ -5,7 +5,8 @@
 //
 // Safe to run twice: the API answers 200 for a scan it already has and 201 for a new one.
 
-import { execFileSync } from 'node:child_process';
+import { CHECK } from './tracker.ts';
+import { scanAt, scanCommits } from './tracker-git.ts';
 
 const [repo] = process.argv.slice(2);
 const base = (process.env.PLATFORM_URL ?? '').replace(/\/+$/, '');
@@ -15,15 +16,14 @@ if (!repo || !base || !token) {
   process.exit(2);
 }
 
-const git = (args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
-const commits = git(['log', '--reverse', '--format=%H', '--', 'data/latest.json']).split('\n').filter(Boolean);
+const commits = scanCommits(repo);
 
 let added = 0;
 for (const sha of commits) {
-  const body = git(['show', `${sha}:data/latest.json`]);
+  const body = scanAt(repo, sha);
   const scan = JSON.parse(body);
   if (scan.scannedAt === null) continue; // the empty placeholder the repository began with
-  const response = await fetch(`${base}/v1/checks/pq-key-exchange/runs`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body });
+  const response = await fetch(`${base}/v1/checks/${CHECK}/runs`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body });
   if (response.status !== 200 && response.status !== 201) {
     console.error(`${scan.scannedAt}: the API answered ${response.status} ${(await response.text()).slice(0, 200)}`);
     process.exit(1);
