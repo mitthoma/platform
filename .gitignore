@@ -3,3 +3,7 @@ cdk.out
 .env
 .vercel
 .vercel-migrate-*
+coverage
+playwright-report
+test-results
+blob-report

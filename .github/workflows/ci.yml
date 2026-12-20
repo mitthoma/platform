@@ -1,18 +1,43 @@
 name: CI
 
+# Every pull request and every push to main runs the same checks. The job
+# names below are the required status checks in .github/rulesets/main.json,
+# so renaming a job means updating the ruleset too.
+
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
-    name: Tests on a real Postgres
+  typecheck:
+    name: Typecheck
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The unit tests need nothing. The tests in test/*.test.ts run against this Postgres, each in its own schema.
     services:
       postgres:
         image: postgres:16
@@ -29,14 +54,89 @@ jobs:
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/platform_test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
+          cache: npm
       - run: npm ci --no-audit --no-fund
-      - run: npm test
+      - run: npm run test:coverage -- --reporter=default --reporter=github-actions
+      - name: Coverage summary
+        if: always()
+        run: |
+          if [ -f coverage/coverage-summary.json ]; then
+            node -e "const t=require('./coverage/coverage-summary.json').total; const row=k=>'| '+k+' | '+t[k].pct+'% | '+t[k].covered+' / '+t[k].total+' |'; console.log(['| | Covered | |','|---|---|---|',...['lines','statements','functions','branches'].map(row)].join('\n'))" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  e2e:
+    name: E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: platform_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/platform_e2e
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      # The specs call the API with Playwright's request fixture, which needs no browser.
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: playwright-report
+          path: playwright-report/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      # The Vercel build with no database address: bundles the function and touches nothing else.
+      - run: npm run build
+      - name: The function bundle loads
+        run: |
+          test -f .vercel/output/config.json
+          test -f .vercel/output/functions/api.func/.vc-config.json
+          # Copied out of the repo first: the root package.json says "type": "module", and the bundle is CommonJS.
+          cp .vercel/output/functions/api.func/index.js "$RUNNER_TEMP/api.cjs"
+          node -e "const h=require(process.argv[1]); if (typeof h !== 'function') { console.error('The bundle does not export a handler.'); process.exit(1); }" "$RUNNER_TEMP/api.cjs"
 
   import:
     name: Import the tracker's real history
@@ -58,14 +158,15 @@ jobs:
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/platform
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
+          cache: npm
       - run: npm ci --no-audit --no-fund
-      # Every scan the tracker has committed, loaded and compared with the tracker's own summaries.
+      # Every scan the tracker has committed, loaded and compared with the tracker's own summaries. Twice, to show a rerun adds nothing.
       - run: git clone --quiet https://github.com/mitthoma/pq-tracker "$RUNNER_TEMP/pq-tracker"
       - run: node src/import-tracker.ts "$RUNNER_TEMP/pq-tracker"
       - run: node src/import-tracker.ts "$RUNNER_TEMP/pq-tracker"
@@ -75,16 +176,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            infra/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm ci --no-audit --no-fund
         working-directory: infra
-      - run: npm test
+      # infra's tests run with the root vitest (project "infra").
+      - run: npm test -- --reporter=default --reporter=github-actions
         working-directory: infra
       # Builds the CloudFormation template and the function bundle. Needs no AWS account.
       - run: npm run synth
