@@ -4,7 +4,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type pg from 'pg';
-import { changes, history, hostHistory, latestScan, saveScan, CHECK } from './tracker.ts';
+import { changes, checks, history, hostHistory, latestScan, saveScan, CHECK } from './tracker.ts';
 import { isSlug, productExists, products, reports, saveReport } from './reports.ts';
 import { status } from './status.ts';
 
@@ -87,15 +87,7 @@ export function createApi({ pool, ingestToken, reportTokens = new Map() }: Optio
       await pool.query('select 1');
       return json(200, { ok: true });
     }
-    if (path === '/v1/checks') {
-      const out = await pool.query(
-        `select c.id, c.layer, c.asset_kind as "assetKind", c.title, c.question,
-                (select max(started_at) from runs r where r.check_id = c.id) as "lastRun",
-                (select count(*)::integer from runs r where r.check_id = c.id) as runs
-         from checks c order by c.id`,
-      );
-      return read(out.rows);
-    }
+    if (path === '/v1/checks') return read(await checks(pool));
     if (path === `/v1/checks/${CHECK}/latest`) {
       const scan = await latestScan(pool);
       return scan ? read(scan) : fail(404, 'No scan has been saved yet.');

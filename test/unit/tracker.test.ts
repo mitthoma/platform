@@ -3,7 +3,7 @@
 // What those statements do to real tables is covered by test/platform.test.ts.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { CHECK, changes, history, hostHistory, latestScan, saveDisputes, saveScan, validateScan } from '../../src/tracker.ts';
+import { CHECK, changes, checks, history, hostHistory, latestScan, saveDisputes, saveScan, validateScan } from '../../src/tracker.ts';
 
 const AT = '2026-12-01T00:00:00Z';
 const row = (host: string, extra: Record<string, unknown> = {}) => ({ sector: 'banks', name: 'Bank', host, status: 'pq', groups: ['X25519MLKEM768'], protocol: 'TLSv1.3', refusal: null, error: null, ...extra });
@@ -250,6 +250,16 @@ describe('saveDisputes', () => {
     const { pool, calls } = fakePool();
     expect(await saveDisputes(pool as never, [])).toEqual({ saved: 0, unknownHosts: [] });
     expect(sqls(calls)).toEqual(['begin', 'delete from disputes where check_id = $1', 'commit']);
+  });
+});
+
+describe('checks', () => {
+  test('lists every check with its last run and run count, in one query', async () => {
+    const rows = [{ id: CHECK, layer: 'public-surface', assetKind: 'host', title: 't', question: 'q', lastRun: null, runs: 0 }];
+    const query = vi.fn().mockResolvedValue({ rows });
+    expect(await checks({ query } as never)).toBe(rows);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0][0]).toMatch(/from checks c order by c\.id/);
   });
 });
 

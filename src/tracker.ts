@@ -215,6 +215,17 @@ function toRow(r: any) {
   };
 }
 
+/** Every check, with when it last ran and how many runs it has. */
+export async function checks(db: Db) {
+  const out = await db.query(
+    `select c.id, c.layer, c.asset_kind as "assetKind", c.title, c.question,
+            (select max(started_at) from runs r where r.check_id = c.id) as "lastRun",
+            (select count(*)::integer from runs r where r.check_id = c.id) as runs
+     from checks c order by c.id`,
+  );
+  return out.rows;
+}
+
 /** The newest scan, in the shape of the tracker's data/latest.json. Null before the first scan. */
 export async function latestScan(db: Db, vantage?: string) {
   const run = await db.query(
