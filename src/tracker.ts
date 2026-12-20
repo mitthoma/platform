@@ -203,8 +203,20 @@ const ROWS = `
   where r.run_id = $1
   order by s.position, o.name, a.identifier`;
 
-function toRow(r: any) {
-  const detail = r.detail ?? {};
+/** What the stored-result query (ROWS) gives for one result. */
+interface StoredDetail { groups?: string[]; protocol?: string | null; refusal?: string | null; error?: string | null; lastKnown?: string | null }
+interface StoredResult {
+  sector: string | null;
+  name: string;
+  host: string;
+  status: string;
+  detail: StoredDetail | null;
+  dispute_note: string | null;
+  dispute_seen: string | null;
+}
+
+function toRow(r: StoredResult) {
+  const detail: StoredDetail = r.detail ?? {};
   // A result that a second network contradicts is flagged, never rewritten. The reader decides how to show it.
   const disputed = r.dispute_note && r.status !== 'unreachable' && r.status !== r.dispute_seen ? r.dispute_note : undefined;
   return {
@@ -237,24 +249,34 @@ export async function latestScan(db: Db, vantage?: string) {
   return { scannedAt: run.rows[0].started_at.toISOString(), vantage: run.rows[0].vantage, scanner: run.rows[0].tool, results: rows.rows.map(toRow) };
 }
 
+/** One scan's totals, as one entry of the tracker's data/history.json. */
+export interface HistoryDay {
+  date: string;
+  total: number;
+  pq: number;
+  classical: number;
+  unreachable: number;
+  sectors: Record<string, { total: number; pq: number }>;
+}
+
 /**
  * One entry per scan, oldest first, in the shape of data/history.json (without
  * the breakdown of reasons). Read from the totals stored when each scan was
  * saved, so the cost does not grow with the number of hosts.
  */
-export async function history(db: Db) {
+export async function history(db: Db): Promise<HistoryDay[]> {
   const totals = await db.query(
     `select ru.id, ru.started_at, t.outcome, t.sector_id as sector, t.assets as n
      from runs ru join run_totals t on t.run_id = ru.id
      where ru.check_id = $1 order by ru.started_at, ru.id`,
     [CHECK],
   );
-  const days = new Map<string, any>();
+  const days = new Map<string, HistoryDay>();
   for (const row of totals.rows) {
     const key = String(row.id);
-    const day = days.get(key) ?? { date: row.started_at.toISOString(), total: 0, pq: 0, classical: 0, unreachable: 0, sectors: {} };
+    const day: HistoryDay = days.get(key) ?? { date: row.started_at.toISOString(), total: 0, pq: 0, classical: 0, unreachable: 0, sectors: {} };
     day.total += row.n;
-    day[row.outcome] += row.n;
+    day[row.outcome as ScanRow['status']] += row.n;
     const sector = (day.sectors[row.sector] ??= { total: 0, pq: 0 });
     sector.total += row.n;
     if (row.outcome === 'pq') sector.pq += row.n;

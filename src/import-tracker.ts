@@ -40,10 +40,10 @@ export async function importTracker(pool: pg.Pool, repo: string, log: (line: str
   for (const day of theirs) {
     const got = mine.get(new Date(day.date).toISOString());
     if (!got) { problems.push(`history: no run for ${day.date}`); continue; }
-    for (const key of ['total', 'pq', 'classical', 'unreachable']) if (got[key] !== day[key]) problems.push(`history ${day.date}: ${key} is ${got[key]} here and ${day[key]} in the tracker`);
+    for (const key of ['total', 'pq', 'classical', 'unreachable'] as const) if (got[key] !== day[key]) problems.push(`history ${day.date}: ${key} is ${got[key]} here and ${day[key]} in the tracker`);
   }
   const firstListed = theirs.length ? new Date(theirs[0].date).toISOString() : '';
-  const line = (c: any) => `${new Date(c.date).toISOString()} ${c.host} ${c.from}>${c.to}`;
+  const line = (c: { date: string; host: string; from: string; to: string }) => `${new Date(c.date).toISOString()} ${c.host} ${c.from}>${c.to}`;
   const theirChanges = JSON.parse(fs.readFileSync(path.join(repo, 'data/changes.json'), 'utf8')).map(line).sort();
   const myChanges = (await changes(pool)).filter((c) => c.date > firstListed).map(line).sort();
   if (JSON.stringify(theirChanges) !== JSON.stringify(myChanges)) problems.push(`changes differ. tracker: ${JSON.stringify(theirChanges)} here: ${JSON.stringify(myChanges)}`);

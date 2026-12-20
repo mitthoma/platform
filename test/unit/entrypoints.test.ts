@@ -3,6 +3,7 @@
 // network are replaced; the API itself is real.
 
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import type { FunctionUrlEvent } from '../../src/lambda.ts';
 
 const db = vi.hoisted(() => ({
   connect: vi.fn(),
@@ -92,7 +93,7 @@ describe('Vercel', () => {
 });
 
 describe('Lambda', () => {
-  const event = (extra: Record<string, unknown> = {}) => ({ requestContext: { http: { method: 'GET' } }, rawPath: '/health', headers: {}, ...extra });
+  const event = (extra: Partial<FunctionUrlEvent> = {}) => ({ requestContext: { http: { method: 'GET' } }, rawPath: '/health', headers: {}, ...extra });
 
   test('on a laptop, DATABASE_URL and INGEST_TOKEN are used directly and the pool is kept between calls', async () => {
     vi.stubEnv('DATABASE_URL', 'postgres://local');

@@ -25,7 +25,16 @@ async function ready(): Promise<pg.Pool> {
   return pool;
 }
 
-export async function api(event: any) {
+/** The parts of a Lambda function-URL event (payload format 2.0) that the API reads. */
+export interface FunctionUrlEvent {
+  requestContext?: { http?: { method?: string } };
+  rawPath?: string;
+  headers?: Record<string, string | undefined>;
+  body?: string;
+  isBase64Encoded?: boolean;
+}
+
+export async function api(event: FunctionUrlEvent) {
   const db = await ready();
   const body = event.body && event.isBase64Encoded ? Buffer.from(event.body, 'base64').toString('utf8') : event.body;
   const out = await createApi({ pool: db, ingestToken })({
